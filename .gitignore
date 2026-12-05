@@ -1,4 +1,8 @@
 config.yaml
+# backups and alternates hold local paths (Drive folders carry the account email)
+config.*.yaml
+!config.example.yaml
+config.yaml.tmp
 AI-Bridge/
 __pycache__/
 *.pyc

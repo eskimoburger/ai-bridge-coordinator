@@ -32,6 +32,7 @@ import argparse
 import base64
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -357,6 +358,10 @@ def run_shell(cmd: str, cwd: Path, timeout: int | None, log_path: Path, env: dic
             _kill_tree(proc)
             log.write(f"\n[coordinator] killed after {timeout}s timeout\n")
             return -9, True
+        except KeyboardInterrupt:  # Ctrl-C in this thread (e.g. --init's dry run): the child has its own session
+            _kill_tree(proc)
+            log.write("\n[coordinator] interrupted\n")
+            raise
         finally:
             with _LIVE_LOCK:
                 _LIVE.discard(proc)
@@ -1662,6 +1667,420 @@ def pending_tasks(cfg: dict) -> list[dict]:
     return rows
 
 
+# --------------------------------------------------------------------------- init: set up a project
+
+INIT_KEYS = ("project_repo", "setup_command", "verify_command")
+NPM_CI = "npm ci --no-audit --no-fund --loglevel=error"
+NPM_DEFAULT_TEST = 'echo "Error: no test specified"'
+PYTHON_CANDIDATES = ("python3", "python3.14", "python3.13", "python3.12", "python3.11", "python3.10", "python3.9")
+LAUNCHD_DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+SHELL_WORDS = {"cd", "echo", "export", "true", "false", "test", "set", "exit", "env", "then", "do", "if"}
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _node_runner(folder: Path) -> str:
+    if (folder / "pnpm-lock.yaml").exists():
+        return "pnpm"
+    if (folder / "yarn.lock").exists():
+        return "yarn"
+    return "npm"
+
+
+def _node_commands(folder: Path) -> tuple[str, list[str]]:
+    """(install command, verify steps) for the package.json in ``folder``."""
+    runner = _node_runner(folder)
+    if runner == "npm":
+        install = NPM_CI if (folder / "package-lock.json").exists() else "npm install --no-audit --no-fund --loglevel=error"
+    else:
+        install = f"{runner} install --frozen-lockfile"
+    scripts = _read_json(folder / "package.json").get("scripts") or {}
+    steps = []
+    if scripts.get("build"):
+        steps.append(f"{runner} run build")
+    test = str(scripts.get("test") or "")
+    if test and NPM_DEFAULT_TEST not in test:
+        steps.append(f"{runner} test")
+    return install, steps
+
+
+def python_with_pytest(env: dict) -> str | None:
+    """First Python on ``env``'s PATH that can import pytest (the bridge runs verify with that PATH)."""
+    for name in PYTHON_CANDIDATES:
+        exe = shutil.which(name, path=env.get("PATH", ""))
+        if not exe:
+            continue
+        try:
+            ok = subprocess.run([exe, "-c", "import pytest"], capture_output=True, env=env, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if ok.returncode == 0:
+            return name
+    return None
+
+
+def detect_project(repo: Path, env: dict) -> dict:
+    """Guess setup and verify commands from the files in ``repo``.
+
+    Returns ``{"kind", "setup", "verify", "notes"}``; ``kind`` is None when nothing matched,
+    and then the user has to give the commands.
+    """
+    notes: list[str] = []
+    wails = repo / "wails.json"
+    if wails.exists():
+        front = str(_read_json(wails).get("frontend:dir") or "frontend").strip("/") or "frontend"
+        folder = repo / front
+        install, steps = _node_commands(folder)
+        verify = "go vet ./... && go test ./..."
+        if steps:
+            verify = f"(cd {shlex.quote(front)} && {' && '.join(steps)}) && {verify}"
+        else:
+            notes.append(f"{front}/package.json ไม่มี script build ฝั่ง Go อาจ embed frontend ไม่ได้")
+        return {"kind": "wails", "setup": f"cd {shlex.quote(front)} && {install}", "verify": verify, "notes": notes}
+    if (repo / "go.mod").exists():
+        return {"kind": "go", "setup": "", "verify": "go test ./...", "notes": notes}
+    if (repo / "package.json").exists():
+        install, steps = _node_commands(repo)
+        if not steps:
+            notes.append("package.json ไม่มี script build หรือ test จึงไม่มีอะไรตรวจงาน")
+        return {"kind": "node", "setup": install, "verify": " && ".join(steps), "notes": notes}
+    markers = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini", "tox.ini")
+    if any((repo / m).exists() for m in markers) or any(repo.glob("test_*.py")) or (repo / "tests").is_dir():
+        python = python_with_pytest(env)
+        if python is None:
+            python = "python3"
+            notes.append("ไม่มี Python ใน PATH ของ bridge ที่มี pytest ต้องติดตั้งก่อน "
+                         "(เช่น python3 -m pip install pytest)")
+        if (repo / "requirements.txt").exists() or (repo / "pyproject.toml").exists():
+            notes.append(f"dependency ของโปรเจกต์ต้องติดตั้งไว้ใน {python} ด้วย")
+        return {"kind": "python", "setup": "", "verify": f"{python} -m pytest -q -p no:cacheprovider", "notes": notes}
+    return {"kind": None, "setup": "", "verify": "", "notes": ["ดูไม่ออกว่าเป็นโปรเจกต์แบบไหน"]}
+
+
+def command_tools(cmd: str) -> list[str]:
+    """Programs a shell command line starts, for the PATH check (``cd x && go test`` -> go)."""
+    tools = []
+    for match in re.finditer(r"(?:^|&&|\|\||;|\||\()\s*([A-Za-z0-9_.+\-/~]+)", cmd):
+        word = match.group(1)
+        if word in SHELL_WORDS or "=" in word or word.startswith("-"):
+            continue
+        if word not in tools:
+            tools.append(word)
+    return tools
+
+
+def worker_tool(worker_command: str) -> str | None:
+    """The program ``worker_command`` runs, skipping a leading ``env [-u NAME] [VAR=x]``."""
+    try:
+        words = shlex.split(worker_command)
+    except ValueError:
+        return None
+    i = 0
+    if words and words[0] == "env":
+        i = 1
+        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
+            i += 2 if words[i] in ("-u", "--unset") else 1
+    return words[i] if i < len(words) else None
+
+
+def find_launchd_job(config_path: Path, agents_dir: Path | None = None) -> dict | None:
+    """The LaunchAgent that runs this coordinator with this config, if any (macOS)."""
+    agents_dir = agents_dir or Path.home() / "Library" / "LaunchAgents"
+    want = Path(config_path).expanduser().resolve()
+    for plist in sorted(agents_dir.glob("*.plist")) if agents_dir.is_dir() else []:
+        try:
+            with open(plist, "rb") as fh:
+                data = plistlib.load(fh)
+        except Exception:
+            continue
+        args = [str(a) for a in data.get("ProgramArguments") or []]
+        if not any(a.endswith("ai_bridge_coordinator.py") for a in args):
+            continue
+        cfg = Path(args[args.index("--config") + 1]) if "--config" in args[:-1] else DEFAULT_CONFIG
+        if not cfg.is_absolute():
+            cfg = Path(str(data.get("WorkingDirectory") or REPO_ROOT)) / cfg
+        if cfg.expanduser().resolve() == want:
+            return {"plist": plist, "label": str(data.get("Label") or plist.stem), "data": data}
+    return None
+
+
+def launchd_env(job: dict | None) -> dict:
+    """The environment the bridge's commands get under launchd: no login shell, no profile."""
+    if job is None:
+        return dict(os.environ)
+    env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "TMPDIR", "SHELL") if k in os.environ}
+    env["PATH"] = LAUNCHD_DEFAULT_PATH
+    env.update({str(k): str(v) for k, v in (job["data"].get("EnvironmentVariables") or {}).items()})
+    return env
+
+
+def missing_tools(tools: list[str], env: dict) -> list[dict]:
+    """Tools the bridge cannot find, with the folder they are in on this terminal's PATH."""
+    out = []
+    for tool in tools:
+        path = Path(tool).expanduser()
+        if "/" in tool and not path.is_absolute():
+            continue  # ./gradlew, scripts/test.sh: lives in the project; the dry run checks it
+        if "/" in tool:
+            if not (path.is_file() and os.access(path, os.X_OK)):
+                out.append({"tool": tool, "dir": None})
+            continue
+        if shutil.which(tool, path=env.get("PATH", "")):
+            continue
+        here = shutil.which(tool)
+        out.append({"tool": tool, "dir": str(Path(here).parent) if here else None})
+    return out
+
+
+def init_dry_run(cfg: dict, repo: Path, setup: str, verify: str, env: dict) -> dict:
+    """Run setup and verify once on a clean checkout, the way a lane does, then clean up."""
+    base_ref = str(cfg.get("worktree_base", "HEAD") or "HEAD")
+    base = _git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], repo)
+    if base.returncode != 0:
+        return {"ok": False, "error": f"worktree_base {base_ref!r} not found in the project"}
+    base_sha = base.stdout.strip()
+    scratch = Path(tempfile.mkdtemp(prefix="ai-bridge-init-"))
+    tree = scratch / "repo"
+    out: dict = {"ok": False, "steps": []}
+    try:
+        added = _git(["worktree", "add", "--detach", str(tree), base_sha], repo)
+        if added.returncode != 0:
+            out["error"] = f"git worktree add failed: {added.stderr.strip()}"
+            return out
+        (scratch / "task.md").write_text("# init dry run\n", encoding="utf-8")
+        (scratch / "outbox").mkdir()
+        values = {"task_file": scratch / "task.md", "outbox_dir": scratch / "outbox", "work_dir": scratch,
+                  "repo_dir": tree, "task_id": "init-dry-run", "model": cfg.get("model", "")}
+        run_env = dict(env)
+        run_env.update({f"BRIDGE_{k.upper()}": str(v) for k, v in values.items()})
+        for name, cmd, minutes in (("setup", setup, _int(cfg, "setup_minutes", 10)),
+                                   ("verify", verify, _int(cfg, "verify_minutes", 10))):
+            if not cmd:
+                continue
+            log = scratch / f"{name}.log"
+            started = time.monotonic()
+            rc, timed_out = run_shell(fill_placeholders(cmd, values), tree, minutes * 60 or None, log, run_env)
+            text = log.read_text(encoding="utf-8", errors="replace")
+            step = {"name": name, "returncode": rc, "timed_out": timed_out,
+                    "seconds": round(time.monotonic() - started, 1), "tail": _tail(text.strip(), 1500)}
+            if rc in (126, 127) or "command not found" in text:
+                step["problem"] = "path"
+            out["steps"].append(step)
+            if rc != 0:
+                return out
+        evidence = collect_git_evidence(tree, base_sha, scratch / "outbox", scratch)
+        if evidence["changed"]:
+            patch = (scratch / "outbox" / "changes.patch").read_text(encoding="utf-8", errors="replace")
+            out["leftovers"] = [s.rsplit(" (", 1)[0] for s in _diffstat(patch)]
+        out["ok"] = not out.get("leftovers")
+        return out
+    finally:
+        _git(["worktree", "remove", "--force", str(tree)], repo)
+        _git(["worktree", "prune"], repo)
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _config_scalar(value: str) -> str:
+    return '"' + value.replace('"', '\\"') + '"'
+
+
+def set_config_values(text: str, values: dict) -> str:
+    """Replace ``key: ...`` lines (or append them), keeping every other line and comment."""
+    lines = text.splitlines()
+    for key, value in values.items():
+        line = f"{key}: {_config_scalar(str(value))}"
+        for i, old in enumerate(lines):
+            if re.match(rf"{re.escape(key)}\s*:", old):
+                lines[i] = line
+                break
+        else:
+            if value == "":
+                continue
+            lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _home_short(path: Path) -> str:
+    try:
+        return "~/" + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
+def _ask(question: str, yes: bool) -> bool:
+    if yes:
+        print(f"{question} [y/N] y (--yes)")
+        return True
+    if not sys.stdin.isatty():
+        print(f"{question} -> ไม่ทำ (ไม่ได้รันในเทอร์มินัล ใส่ --yes ถ้าจะให้ทำเลย)")
+        return False
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=30)
+
+
+def run_init(cfg_path: Path, project: str, setup_cmd: str | None = None, verify_cmd: str | None = None,
+             yes: bool = False, agents_dir: Path | None = None, restart: bool = True) -> int:
+    """``--init``: point the bridge at a project, check its commands for real, and write the config."""
+    cfg = load_config(cfg_path)
+    repo = Path(project).expanduser().resolve()
+    print(f"1) โปรเจกต์: {_home_short(repo)}")
+    if not repo.is_dir() or _git(["rev-parse", "--git-dir"], repo).returncode != 0:
+        print("   ไม่ใช่ git repository: bridge ต้องใช้ git เพื่อแยก worktree ต่องาน")
+        return 2
+    job = find_launchd_job(cfg_path, agents_dir) if sys.platform == "darwin" or agents_dir else None
+    env = launchd_env(job)
+
+    found = detect_project(repo, env)
+    setup = (setup_cmd if setup_cmd is not None else found["setup"]).strip()
+    verify = (verify_cmd if verify_cmd is not None else found["verify"]).strip()
+    print(f"   ชนิด: {found['kind'] or 'ไม่รู้จัก'}")
+    print(f"   setup_command:  {setup or '(ไม่มี)'}")
+    print(f"   verify_command: {verify or '(ไม่มี)'}")
+    for note in found["notes"]:
+        print(f"   หมายเหตุ: {note}")
+    if not verify and sys.stdin.isatty() and not yes:
+        verify = input("   ใส่คำสั่งตรวจงาน (verify_command) เช่น make test, เว้นว่าง = ไม่ตรวจ: ").strip()
+        setup = input("   ใส่คำสั่งเตรียม worktree (setup_command) เว้นว่างได้: ").strip() or setup
+
+    print("2) เครื่องมือที่ bridge ต้องหาเจอ")
+    if job is None:
+        print("   ไม่พบ LaunchAgent ที่รัน config นี้ จึงเช็กด้วย PATH ของเทอร์มินัลนี้แทน")
+    else:
+        print(f"   ใช้ PATH ของ launchd job {job['label']}")
+    tools = command_tools(setup) + command_tools(verify)
+    worker = worker_tool(str(cfg.get("worker_command", "")))
+    if worker:
+        tools.append(worker)
+    missing = missing_tools(list(dict.fromkeys(tools)), env)
+    plist_changed = False
+    if not missing:
+        print("   ครบ: " + ", ".join(dict.fromkeys(tools)))
+    for item in missing:
+        where = f" (เจอที่ {_home_short(Path(item['dir']))} ในเทอร์มินัลนี้)" if item["dir"] else " (ไม่เจอในเครื่องนี้เลย ต้องติดตั้งก่อน)"
+        print(f"   หาไม่เจอ: {item['tool']}{where}")
+    add_dirs = list(dict.fromkeys(m["dir"] for m in missing if m["dir"]))
+    if job is not None and add_dirs:
+        new_path = env["PATH"] + ":" + ":".join(add_dirs)
+        if _ask(f"   เพิ่ม {', '.join(_home_short(Path(d)) for d in add_dirs)} เข้า PATH ของ launchd job?", yes):
+            backup = job["plist"].with_name(job["plist"].name + time.strftime(".bak-%Y%m%d-%H%M%S"))
+            shutil.copy2(job["plist"], backup)
+            data = dict(job["data"])
+            data["EnvironmentVariables"] = dict(data.get("EnvironmentVariables") or {}, PATH=new_path)
+            with open(job["plist"], "wb") as fh:
+                plistlib.dump(data, fh)
+            job["data"] = data
+            env = launchd_env(job)
+            plist_changed = True
+            print(f"   แก้ PATH แล้ว (สำรองไว้ที่ {_home_short(backup)})")
+
+    print("3) ลองรันจริงหนึ่งรอบบน checkout สะอาด (แบบเดียวกับที่ bridge รันงาน)")
+    dry = None
+    if setup or verify:
+        dry = init_dry_run(cfg, repo, setup, verify, env)
+        if dry.get("error"):
+            print(f"   {dry['error']}")
+        for step in dry.get("steps", []):
+            mark = "ผ่าน" if step["returncode"] == 0 else ("เกินเวลา" if step["timed_out"] else f"ไม่ผ่าน (exit {step['returncode']})")
+            print(f"   {step['name']}: {mark} ใน {step['seconds']} วินาที")
+            if step["returncode"] != 0:
+                if step.get("problem") == "path":
+                    print("   สาเหตุน่าจะเป็น: หาคำสั่งไม่เจอใน PATH ของ bridge (ดูข้อ 2)")
+                elif step["name"] == "verify":
+                    print("   verify ไม่ผ่านตั้งแต่โค้ดยังไม่ถูกแก้ งานทุกงานจะไม่ผ่านไปด้วย ต้องแก้คำสั่งหรือโปรเจกต์ก่อน")
+                print(_gutter(step["tail"]))
+        if dry.get("leftovers"):
+            print("   คำสั่งทิ้งไฟล์ที่ git ไม่ได้ ignore ไว้: " + ", ".join(dry["leftovers"][:10]))
+            print("   ทุกงานจะนับไฟล์พวกนี้เป็นงานที่ทำ และ merge เข้าโปรเจกต์ด้วย ให้เพิ่มลง .gitignore ของโปรเจกต์ก่อน")
+    else:
+        print("   ข้าม: ไม่มีคำสั่งให้ลอง")
+
+    new_cfg = dict(cfg, project_repo=str(repo), setup_command=setup, verify_command=verify)
+    print("4) เรื่องที่ควรรู้")
+    warned = False
+    if _git(["status", "--porcelain"], repo).stdout.strip():
+        print("   โปรเจกต์มีไฟล์ที่ยังไม่ commit: งานจะเริ่มจาก commit ล่าสุด ไม่เห็นไฟล์พวกนี้ "
+              "และ auto-accept จะ merge ไม่ได้จนกว่าจะ commit")
+        warned = True
+    problem = auto_accept_problem(new_cfg)
+    if problem and problem != "off":
+        print(f"   auto-accept จะหยุดชั่วคราว: {problem}")
+        warned = True
+    old_repo = _project_repo(cfg)
+    if old_repo is not None and old_repo != repo and old_repo.is_dir():
+        left = pending_tasks(cfg)
+        if left:
+            print(f"   โปรเจกต์เดิม {old_repo.name} ยังมีงานรอตรวจ {len(left)} งาน: "
+                  + ", ".join(r["branch"] for r in left) + " (เปลี่ยนโปรเจกต์แล้ว --accept/--reject จะใช้ไม่ได้จนกว่าจะเปลี่ยนกลับ)")
+            warned = True
+    if not verify:
+        print("   ไม่มี verify_command: งานผ่านเมื่อแค่มีการแก้ไฟล์ และ auto-accept จะไม่ทำงาน")
+        warned = True
+    if not warned:
+        print("   ไม่มี")
+
+    values = {"project_repo": _home_short(repo), "setup_command": setup, "verify_command": verify}
+    current = {k: str(cfg.get(k, "") or "") for k in INIT_KEYS}
+    same = (_project_repo(cfg) == repo and current["setup_command"] == setup and current["verify_command"] == verify)
+    ok = dry is None or dry.get("ok", False)
+    print("5) config.yaml")
+    config_changed = False
+    if same:
+        print("   ตรงกับ config เดิมอยู่แล้ว ไม่ต้องแก้")
+    else:
+        question = "   เขียนค่าข้างบนลง config.yaml?" if ok else "   การลองรันยังไม่ผ่าน จะเขียนลง config.yaml ทั้งอย่างนั้นไหม?"
+        if _ask(question, yes and ok):
+            text = cfg_path.read_text(encoding="utf-8")
+            new_text = set_config_values(text, values)
+            tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+            tmp.write_text(new_text, encoding="utf-8")
+            back = load_config(tmp)
+            if (str(back.get("setup_command", "") or "") != setup or str(back.get("verify_command", "") or "") != verify
+                    or _project_repo(back) != repo):
+                tmp.unlink()
+                print("   เขียนไม่ได้อย่างปลอดภัย (คำสั่งมีทั้ง \\\" และ ' #') ให้แก้ config.yaml เอง")
+                return 1
+            backup = cfg_path.with_name(time.strftime("config.backup-%Y%m%d-%H%M%S.yaml"))
+            shutil.copy2(cfg_path, backup)
+            os.replace(tmp, cfg_path)
+            config_changed = True
+            print(f"   เขียนแล้ว (ของเดิมสำรองไว้ที่ {backup.name})")
+
+    if job is not None and (config_changed or plist_changed) and restart:
+        busy = stale_lanes(load_config(cfg_path))
+        target = f"gui/{os.getuid()}/{job['label']}"
+        print("6) รีสตาร์ต bridge")
+        if busy:
+            print(f"   ยังมีงานรันอยู่ ({', '.join(busy)}) ไม่รีสตาร์ตให้ เพราะจะฆ่างานนั้น รอให้จบแล้วรันเอง:")
+            print(f"   launchctl kickstart -k {target}" if not plist_changed else
+                  f"   launchctl bootout {target}; launchctl bootstrap gui/{os.getuid()} {job['plist']}")
+        elif _ask("   รีสตาร์ต bridge ให้ใช้ค่าใหม่เลย?", yes):
+            if plist_changed:
+                _launchctl("bootout", target)
+                for _ in range(20):
+                    if _launchctl("print", target).returncode != 0:
+                        break
+                    time.sleep(0.5)
+                done = _launchctl("bootstrap", f"gui/{os.getuid()}", str(job["plist"]))
+            else:
+                done = _launchctl("kickstart", "-k", target)
+            print("   รีสตาร์ตแล้ว" if done.returncode == 0 else f"   รีสตาร์ตไม่สำเร็จ: {done.stderr.strip()}")
+    elif job is None and config_changed:
+        print("6) ถ้ารัน bridge ค้างไว้อยู่ ให้หยุดแล้วเปิดใหม่เพื่อใช้ค่าใหม่")
+    return 0 if ok else 1
+
+
 # --------------------------------------------------------------------------- selftest
 
 def _write_selftest_worker(tmp: Path) -> Path:
@@ -1731,6 +2150,10 @@ def main() -> int:
     group.add_argument("--reject", metavar="TASK", help="delete bridge/TASK and its worktree")
     group.add_argument("--results", action="store_true", help="print recent results as text for the planner chat")
     group.add_argument("--status", action="store_true", help="show queued, running and recent tasks, and where their files are")
+    group.add_argument("--init", metavar="PROJECT", help="point the bridge at a git project: detect, test-run and save its setup/verify commands")
+    parser.add_argument("--setup-cmd", help="with --init: use this setup_command instead of the detected one ('' = none)")
+    parser.add_argument("--verify-cmd", help="with --init: use this verify_command instead of the detected one")
+    parser.add_argument("--yes", action="store_true", help="with --init: accept every proposal without asking")
     parser.add_argument("--force", action="store_true", help="with --accept: merge even if the task did not finish 'done'")
     parser.add_argument("--hours", type=float, default=24, help="with --results: how far back to look")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
@@ -1744,6 +2167,12 @@ def main() -> int:
     if not cfg_path.exists():
         print(f"config not found: {cfg_path} (copy config.example.yaml -> config.yaml)")
         return 2
+    if args.init:
+        try:
+            return run_init(cfg_path, args.init, args.setup_cmd, args.verify_cmd, yes=args.yes)
+        except KeyboardInterrupt:
+            print("\nหยุดแล้ว ยังไม่ได้แก้ config (ถ้ายังไม่ถึงขั้นที่ 5)", file=sys.stderr)
+            return 130
     cfg = load_config(cfg_path)
     if args.results:
         text = format_results(finished_since(cfg, time.time() - args.hours * 3600), _project_repo(cfg),

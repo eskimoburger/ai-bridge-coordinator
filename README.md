@@ -187,6 +187,7 @@ python scripts/ai_bridge_coordinator.py --once
 | `python scripts/ai_bridge_coordinator.py --selftest` | ทดสอบตัวเองแบบไม่แตะข้อมูลจริง |
 | `python scripts/ai_bridge_coordinator.py --once` | วนสแกนหนึ่งรอบแล้วจบ |
 | `python scripts/ai_bridge_coordinator.py --loop` | วนสแกนต่อเนื่องตาม `poll_seconds` |
+| `python scripts/ai_bridge_coordinator.py --init <โฟลเดอร์โปรเจกต์>` | ตั้ง/เปลี่ยนโปรเจกต์: เดาคำสั่ง setup/verify, เช็ก PATH ของ launchd, ลองรันจริง แล้วเขียน config |
 | `python scripts/ai_bridge_coordinator.py --status` | ดูภาพรวม: งานที่รอคิว กำลังรัน รอคนทำ รอตรวจ ผลล่าสุด และโฟลเดอร์ของแต่ละอย่างในเครื่อง |
 | `python scripts/ai_bridge_coordinator.py --pending` | ดู branch `bridge/*` ที่รอตรวจ |
 | `python scripts/ai_bridge_coordinator.py --accept <งาน>` | merge งานเข้าโปรเจกต์ แล้วลบ worktree + branch |
@@ -198,6 +199,38 @@ python scripts/ai_bridge_coordinator.py --once
 > ส่วนตัวตรวจงานควรใช้ `--once` หรือ `--selftest` เพื่อไม่ให้มีโปรเซสค้าง
 
 ## ใช้กับ OpenCode + git worktree (แนะนำ)
+
+### ตั้งค่าโปรเจกต์ด้วย `--init` (ง่ายที่สุด)
+
+```bash
+python3 scripts/ai_bridge_coordinator.py --init ~/code/my-project
+```
+
+ใช้ทั้งตอนตั้งค่าครั้งแรกและตอนเปลี่ยนโปรเจกต์ มี 6 ขั้น:
+
+1. ดูไฟล์ในโปรเจกต์แล้วเสนอ `setup_command` / `verify_command`
+   - Wails (`wails.json`): `cd frontend && npm ci ...` และ `(cd frontend && npm run build) && go vet ./... && go test ./...`
+   - Go (`go.mod`): `go test ./...`
+   - Node (`package.json`): ติดตั้งตาม lockfile (npm / pnpm / yarn) แล้ว `build` และ `test` ถ้ามี script
+   - Python: `<python> -m pytest -q -p no:cacheprovider` โดยเลือก Python ตัวแรกใน PATH ของ bridge ที่มี pytest
+   - ไม่รู้จัก: ถามคำสั่งเอง หรือส่งมากับ `--verify-cmd "make test"` และ `--setup-cmd "..."`
+2. เช็กว่าเครื่องมือในคำสั่ง (และตัวทำใน `worker_command`) หาเจอใน **PATH ของ launchd** ไม่ใช่ PATH
+   ของเทอร์มินัล ถ้าไม่เจอแต่เทอร์มินัลเจอ จะเสนอเพิ่มโฟลเดอร์นั้นเข้า plist ให้ (สำรอง plist ไว้ก่อน)
+   กันปัญหา verify ตายด้วย exit 127
+3. ลองรัน setup แล้ว verify จริงหนึ่งรอบบน worktree สะอาดด้วย environment แบบ launchd แล้วลบทิ้ง
+   - exit 126/127 = หาคำสั่งไม่เจอ
+   - verify ไม่ผ่านตั้งแต่ยังไม่แก้โค้ด = งานทุกงานจะไม่ผ่าน
+   - คำสั่งทิ้งไฟล์ที่ไม่ได้อยู่ใน `.gitignore` = ทุกงานจะ merge ไฟล์พวกนั้นเข้าไปด้วย ให้แก้ `.gitignore` ก่อน
+4. เตือนเรื่องที่ควรรู้ เช่น โปรเจกต์มีไฟล์ยังไม่ commit, auto-accept จะหยุดเพราะอยู่คนละ branch,
+   โปรเจกต์เดิมยังมีงานรอตรวจ
+5. ถามก่อนเขียน `project_repo`, `setup_command`, `verify_command` ลง `config.yaml` (แก้เฉพาะ 3 บรรทัดนี้
+   บรรทัดอื่นและคอมเมนต์อยู่ครบ สำรองของเดิมเป็น `config.backup-<เวลา>.yaml`) ถ้าลองรันไม่ผ่าน จะถามย้ำ
+6. ถามก่อนรีสตาร์ต launchd job ถ้ามีงานรันอยู่จะไม่รีสตาร์ต แต่บอกคำสั่งให้รันเองทีหลัง
+
+ไม่ได้รันในเทอร์มินัล (เช่นสั่งจากสคริปต์) = รายงานอย่างเดียว ไม่แก้อะไร ใส่ `--yes` ถ้าจะให้ทำทุกข้อเลย
+(`--yes` จะไม่เขียน config ถ้าการลองรันไม่ผ่าน)
+
+### ตั้งค่าเอง
 
 ```yaml
 project_repo: ~/code/my-project
