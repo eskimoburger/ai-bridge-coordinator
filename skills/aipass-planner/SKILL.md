@@ -1,7 +1,7 @@
 ---
 name: aipass-planner
 description: Break a coding request into small task files (bridge-<name>.md) for the AI-Bridge, which runs OpenCode on the user's home computer, and summarize the results that come back. Use for ANY request to write, add, fix or change code in a project (including Thai requests such as เพิ่มฟังก์ชัน, แก้บั๊ก, สั่งงาน, ส่งให้เครื่องที่บ้าน), when the user pastes a message starting with "AI-Bridge results", and when the user asks about the result or state of a bridge task (STATUS.md, done/, outbox/, changes.patch).
-version: 1.8
+version: 1.9
 ---
 
 # AI-Bridge Planner
@@ -54,6 +54,11 @@ the Google Drive app on their computer may not be running.
 2. Split the work into tasks:
    - Each task finishes in about 20 minutes and touches about 5 files or fewer.
    - Tasks must not depend on each other; each runs in parallel on its own git branch.
+   - Tasks you issue together must not share a file: a file appears under "Relevant files" in
+     at most one of them. If two changes need the same file, put them in one task. (The bridge
+     runs tasks that list the same file one after another, so sharing only costs time, but the
+     second task then starts without the first one's change unless it was accepted.)
+   - List every file the task may edit under "Relevant files", one path per line.
    - If the work must happen in order, issue only the first task and tell the user you will
      issue the next one after the first one passes.
 3. Name each task with lowercase a-z, 0-9 and hyphens only, for example `fix-login-redirect`.

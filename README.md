@@ -242,6 +242,11 @@ model: opencode/deepseek-v4.1-flash-free
 ```
 
 - ทุกงานได้ worktree ที่ `working/<run-id>/repo` บน branch `bridge/<run-id>` จาก `worktree_base`
+- **งานที่แก้ไฟล์เดียวกันไม่รันพร้อมกัน (`overlap_guard`, เปิดเป็นค่าเริ่มต้น):** สะพานอ่านรายการใต้หัวข้อ
+  `## Relevant files` ของใบงาน ถ้าใบงานใหม่มีไฟล์ซ้ำกับงานที่กำลังรัน (โฟลเดอร์หรือ glob เช่น `src/auth/**`
+  นับว่าครอบไฟล์ข้างใน) จะรอใน inbox จนงานนั้นจบ งานอื่นที่ไม่ซ้ำรันขนานตามปกติ `STATUS.md` บอกว่ารองานไหน
+  ใบงานที่ไม่มีรายการไฟล์ไม่ถูกจำกัด เหตุผล: สองเอเจนต์แก้โค้ดส่วนเดียวกันพร้อมกันสำเร็จน้อยลงราว 30%
+  และ merge มักชนกัน ถ้าเปิด auto-accept งานที่สองจะเริ่มจากผลของงานแรกที่ merge แล้ว ปิดได้ด้วย `overlap_guard: false`
 - ตัวทำรันใน worktree นั้น (`{repo_dir}`) — ไม่ต้องใส่ `-w` ให้ OpenCode
 - ถ้าตั้ง `setup_command` ไว้ ระบบรันใน worktree ก่อนตัวทำเริ่ม ครั้งเดียวต่องาน (เช่น
   `cd frontend && npm ci` เพราะ worktree ใหม่ไม่มี `node_modules`) ถ้าไม่ผ่าน งานจบเป็น `error`
@@ -454,6 +459,7 @@ Drive จึงไม่ต้องอัปโหลดทุก 20 วิน�
 | `results_diff_chars` | ตัด diff ในสรุปผลต่องานที่กี่ตัวอักษร (ถ้าถูกตัดจะบอกไว้) | `20000` |
 | `dangerously_auto_accept` | **อันตราย** merge งานที่เทสต์ผ่านให้เลยโดยไม่มีคนตรวจ | `false` |
 | `auto_accept_branch` | branch เดียวที่ auto-accept ยอม merge เข้า | `main` |
+| `overlap_guard` | ใบงานที่ `Relevant files` ซ้ำกับงานที่กำลังรัน ให้รอจนงานนั้นจบ | `true` |
 | `test_guard` | ไม่ auto-accept งานที่ลบ ข้าม หรือลด assertion ในเทสต์ ให้คนตรวจก่อน | `true` |
 | `results_port` | พอร์ต (127.0.0.1) ที่ปุ่มดึงผลใน extension อ่าน `0` = ปิด | `8765` |
 | `status_file` | ชื่อไฟล์สถานะใน `bridge_root` ที่ AiPASS อ่านจาก Drive (`off` = ปิด) | `STATUS.md` |

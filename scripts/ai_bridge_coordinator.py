@@ -839,6 +839,71 @@ def intake(cfg: dict, rejected: list, auth_required: list) -> list[Path]:
     return clean
 
 
+_FILES_HEADING = re.compile(r"^\s*#*\s*(relevant files|files|ไฟล์ที่เกี่ยวข้อง)\s*:?\s*$", re.IGNORECASE)
+_ANY_HEADING = re.compile(
+    r"^\s*(#.*|(goal|acceptance criteria|do not|relevant files|เป้าหมาย|เกณฑ์ผ่าน|ห้าม)\s*:?\s*)$", re.IGNORECASE)
+_PATHISH = re.compile(r"^[\w.\-/*?\[\]+()@~,=]+$")  # +page.svelte, (group)/, @scope/pkg
+
+
+def task_files(task: Path) -> list[str]:
+    """Paths listed under the task's ``## Relevant files`` heading (empty when there is none).
+
+    Also accepts the heading without ``#`` (text copied from a rendered page loses it).
+    """
+    try:
+        lines = task.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    files: list[str] = []
+    inside = False
+    for line in lines:
+        if _FILES_HEADING.match(line):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if _ANY_HEADING.match(line):
+            break
+        bullet = re.match(r"^\s*[-*+]\s+(.*)$", line)
+        if not bullet:
+            continue
+        quoted = re.search(r"`([^`]+)`", bullet.group(1))
+        word = (quoted.group(1) if quoted else bullet.group(1).split()[0] if bullet.group(1).split() else "").strip()
+        word = word[2:] if word.startswith("./") else word
+        pathish = _PATHISH.match(word.replace(" ", "") if quoted else word)  # spaces only inside backticks
+        if word and pathish and word not in files:
+            files.append(word)
+    return files
+
+
+def _path_key(path: str) -> str:
+    cut = re.split(r"[*?\[]", path, maxsplit=1)[0]
+    return cut.strip("/")
+
+
+def paths_overlap(a: str, b: str) -> bool:
+    """True when two listed paths can touch the same file (a folder or glob covers what is under it)."""
+    x, y = _path_key(a), _path_key(b)
+    if not x or not y:  # "*" or "**/*.py": could be anything
+        return True
+    return x == y or x.startswith(y + "/") or y.startswith(x + "/")
+
+
+def _overlap_guard(cfg: dict) -> bool:
+    return str(cfg.get("overlap_guard", True)).strip().lower() not in ("false", "0", "no", "off")
+
+
+def _blocking_lane(files: list[str], lanes) -> tuple[str, list[str]] | None:
+    """The first running lane that lists a file this task also lists, and the shared files."""
+    if not files:
+        return None
+    for lane in lanes:
+        shared = [f for f in files if any(paths_overlap(f, g) for g in lane.get("files") or [])]
+        if shared:
+            return lane["run_id"], shared
+    return None
+
+
 def stale_lanes(cfg: dict) -> list[str]:
     """Lane folders with no ``result.json``: left by a crash or ``kill -9``."""
     work_root = _dir(cfg, "working_dir", "working")
@@ -937,17 +1002,22 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                 accepting = deadline is None or time.monotonic() < deadline
                 free = lanes - len(running)
                 if accepting and free > 0:
-                    started = False
-                    for task in intake(cfg, rejected, auth_required)[:free]:
+                    for task in intake(cfg, rejected, auth_required):
+                        if free <= 0:
+                            break
+                        files = task_files(task)
+                        if _overlap_guard(cfg) and _blocking_lane(files, running.values()):
+                            continue  # shares a file with a running lane: wait in the inbox for it
                         try:
                             run_id, work_dir = claim_task(task, work_root)
                         except OSError:  # vanished between intake and claim
                             continue
                         future = pool.submit(run_task, task.name, run_id, work_dir, cfg)
-                        running[future] = {"task": task.name, "run_id": run_id, "started": time.time()}
-                        started = True
-                    if started:
-                        write_status(cfg, list(running.values()))
+                        running[future] = {"task": task.name, "run_id": run_id, "started": time.time(),
+                                           "files": files}
+                        free -= 1
+                # cheap when nothing changed; also shows queued tasks that wait for an overlapping lane
+                write_status(cfg, list(running.values()))
                 if not running:
                     break
                 finished, _ = wait(list(running), timeout=5, return_when=FIRST_COMPLETED)
@@ -1447,7 +1517,12 @@ def status_text(cfg: dict, running: list[dict] | None = None, now: float | None 
     else:
         rows = [f"{lane['run_id']} (started {_clock(lane['started'])})" for lane in lanes]
         out.append("- Running, or left by a crash: " + (", ".join(rows) or "nothing"))
-    out.append("- Queued in the inbox: " + (", ".join(_names(_dir(cfg, "inbox_dir", "inbox"))) or "nothing"))
+    inbox = _dir(cfg, "inbox_dir", "inbox")
+    queued = []
+    for name in _names(inbox):
+        block = _blocking_lane(task_files(inbox / f"{name}.md"), running or []) if _overlap_guard(cfg) else None
+        queued.append(f"{name} (waits for {block[0]}, which also changes {', '.join(block[1])})" if block else name)
+    out.append("- Queued in the inbox: " + (", ".join(queued) or "nothing"))
     waiting = _names(_dir(cfg, "approve_dir", "auth-queue"))
     out.append("- Waiting for a person to do by hand (auth-queue): " + (", ".join(waiting) or "nothing"))
     if repo is not None:

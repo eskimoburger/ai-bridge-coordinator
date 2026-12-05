@@ -64,6 +64,8 @@ verify_minutes: 10
 # ลูปในอัตโนมัติ: ถ้า verify ไม่ผ่าน ส่ง error (ท้าย verify.log, ปิดบังค่าที่ดูเหมือนความลับแล้ว)
 # กลับให้ตัวทำแก้ต่อ สูงสุดกี่รอบ (0 = ไม่ลองซ้ำ) แต่ละรอบใช้เวลาได้ถึง round_minutes
 max_retries: 2
+# ใบงานที่ "Relevant files" ซ้ำกับงานที่กำลังรัน ให้รอใน inbox จนงานนั้นจบ (กันแก้ไฟล์ชนกัน) false = ปิด
+overlap_guard: true
 
 # คำสั่งรันงาน — ตัวแปรที่ใช้ได้ (ถูก quote ให้อัตโนมัติ ไม่ต้องใส่เครื่องหมายคำพูดเอง):
 #   {task_file} {outbox_dir} {work_dir} {repo_dir} {task_id} {model}
