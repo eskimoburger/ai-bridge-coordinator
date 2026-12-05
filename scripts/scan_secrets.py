@@ -13,6 +13,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -26,9 +27,26 @@ TEXT_EXTS = {
 }
 
 
+def _publishable(root: Path):
+    """Files git would publish (tracked + untracked-but-not-ignored).
+
+    Ignored files such as a local ``config.yaml`` (whose Google Drive path
+    contains the account email on macOS) are never pushed, so they are skipped.
+    Falls back to every file when ``root`` is not inside a git work tree.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            cwd=str(root), capture_output=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return sorted(root.rglob("*"))
+    return sorted(root / name for name in out.decode("utf-8").split("\0") if name)
+
+
 def scan_dir(root: Path):
     findings = []
-    for path in sorted(root.rglob("*")):
+    for path in _publishable(root):
         if not path.is_file():
             continue
         if any(part in SKIP_DIRS for part in path.parts):

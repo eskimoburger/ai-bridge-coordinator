@@ -48,3 +48,15 @@ def test_clean_text_has_no_hits():
 def test_repository_is_clean():
     findings = scan_secrets.scan_dir(REPO_ROOT)
     assert findings == [], findings
+
+
+def test_git_ignored_files_are_skipped(tmp_path):
+    import subprocess
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("config.yaml\n", encoding="utf-8")
+    leak = "user" + "@" + "example" + ".org"
+    (tmp_path / "config.yaml").write_text(f"bridge_root: /Drive-{leak}/AI-Bridge\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("clean\n", encoding="utf-8")
+    assert scan_secrets.scan_dir(tmp_path) == []
+    (tmp_path / "notes.md").write_text(f"mail {leak}\n", encoding="utf-8")
+    assert [f[0].name for f in scan_secrets.scan_dir(tmp_path)] == ["notes.md"]
