@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI-Bridge Sender",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Send AI-Bridge task blocks from Gemini Enterprise (AiPASS) or Gemini to ~/Downloads/ai-bridge with one click, and pull results back into the chat.",
   "permissions": [
     "downloads",

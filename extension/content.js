@@ -9,6 +9,30 @@
   const slug = (s) =>
     s.toLowerCase().replace(/^bridge-/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
 
+  // chrome.runtime.sendMessage with the two failure modes handled: the extension was reloaded or
+  // updated while this tab stayed open (the old script loses its connection and the call throws or
+  // never answers), and a reply that never comes. cb always runs exactly once.
+  const STALE = "extension อัปเดตแล้ว กด F5 รีโหลดหน้านี้ก่อน";
+  function send(msg, cb, timeoutMs = 15000) {
+    let done = false;
+    const finish = (res) => { if (!done) { done = true; cb(res); } };
+    const timer = setTimeout(() => finish({ ok: false, error: "timeout" }), timeoutMs);
+    try {
+      if (!chrome.runtime || !chrome.runtime.id) throw new Error("context invalidated");
+      chrome.runtime.sendMessage(msg, (res) => {
+        clearTimeout(timer);
+        const err = chrome.runtime.lastError;
+        finish(err || !res ? { ok: false, error: err ? err.message : "no reply" } : res);
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      finish({ ok: false, error: "stale", detail: String(e) });
+    }
+  }
+  const failText = (res) =>
+    res.error === "stale" || /context invalidated|Receiving end/i.test(res.error || "") ? STALE
+      : res.error === "timeout" ? "ไม่มีการตอบกลับ ลองรีโหลดหน้า (F5)" : `ส่งไม่สำเร็จ: ${res.error}`;
+
   function* walk(root) {
     // Yield every <pre> in root and in nested open shadow roots.
     for (const pre of root.querySelectorAll("pre")) yield pre;
@@ -75,10 +99,9 @@
       }
       if (btn.dataset.sent && !window.confirm(`ส่งใบงานนี้ไปแล้ว (${btn.dataset.sent}) จะส่งซ้ำอีกครั้งไหม?`)) return;
       paint(btn, "กำลังส่ง...", "#1a73e8", true);
-      chrome.runtime.sendMessage({ type: "ai-bridge-save", name, text }, (res) => {
-        const ok = res && res.ok && !chrome.runtime.lastError;
-        if (ok) btn.dataset.sent = res.file;
-        paint(btn, ok ? `ส่งแล้ว: ${res.file}` : "ส่งไม่สำเร็จ ลองอีกครั้ง", ok ? "#188038" : "#d93025", false);
+      send({ type: "ai-bridge-save", name, text }, (res) => {
+        if (res.ok) btn.dataset.sent = res.file;
+        paint(btn, res.ok ? `ส่งแล้ว: ${res.file}` : failText(res), res.ok ? "#188038" : "#d93025", false);
       });
     });
     return btn;
@@ -186,11 +209,10 @@
       const target = findChatInput(); // read before the click moves focus away
       btn.disabled = true;
       btn.textContent = "กำลังดึงผล...";
-      chrome.runtime.sendMessage({ type: "ai-bridge-pull", again: event.shiftKey }, async (res) => {
+      send({ type: "ai-bridge-pull", again: event.shiftKey }, async (res) => {
         btn.disabled = false;
-        if (chrome.runtime.lastError || !res) return say("ติดต่อ extension ไม่ได้ ลองรีโหลดหน้า", "#d93025");
         if (!res.ok) {
-          return say(res.error === "bridge-offline" ? "สะพานไม่ได้เปิด (results_port)" : `ดึงไม่สำเร็จ: ${res.error}`, "#d93025");
+          return say(res.error === "bridge-offline" ? "สะพานไม่ได้เปิด (results_port)" : failText(res), "#d93025");
         }
         if (!res.count) return say("ยังไม่มีผลใหม่", "#5f6368");
         let copied = false;
@@ -223,11 +245,12 @@
   // mark them pulled; otherwise just show the count on the button. It never presses send.
   function autoCheck(btn) {
     if (document.visibilityState !== "visible" || btn.disabled) return;
-    chrome.runtime.sendMessage({ type: "ai-bridge-pull", peek: true }, (res) => {
-      if (chrome.runtime.lastError || !res || !res.ok || !res.count) return;
+    send({ type: "ai-bridge-pull", peek: true }, (res) => {
+      if (res.error === "stale") return btn._say(STALE, "#d93025");
+      if (!res.ok || !res.count) return;
       const box = findChatInput();
       if (res.autoPaste && box && isEmpty(box) && insertText(box, res.text)) {
-        chrome.runtime.sendMessage({ type: "ai-bridge-mark", now: res.now });
+        send({ type: "ai-bridge-mark", now: res.now }, () => {});
         btn._say(`วางผลใหม่ ${res.count} งานให้แล้ว ตรวจแล้วกดส่งเอง`, "#188038");
       } else {
         btn._say(`มีผลใหม่ ${res.count} งาน กดเพื่อวาง`, "#e37400");
