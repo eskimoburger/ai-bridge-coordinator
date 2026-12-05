@@ -65,3 +65,43 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     .catch((err) => sendResponse({ ok: false, error: String(err) }));
   return true; // keep the channel open for the async response
 });
+
+// ---------------------------------------------------------------- results back into the chat
+// The bridge serves finished results on 127.0.0.1 (results_port in config.yaml, default 8765).
+// Only this extension can read them: the bridge wants the X-AI-Bridge header and sends no CORS headers.
+
+const RESULTS_URL = "http://127.0.0.1:8765/results";
+
+async function pullResults(again, peek) {
+  // again (Shift-click): ignore what was already pulled and fetch the last 24 hours.
+  // peek (background check): look without marking the results as pulled.
+  const { lastPulled = 0 } = again ? {} : await chrome.storage.local.get("lastPulled");
+  let res;
+  try {
+    res = await fetch(`${RESULTS_URL}?since=${encodeURIComponent(lastPulled)}`, {
+      headers: { "X-AI-Bridge": "1" },
+      cache: "no-store",
+    });
+  } catch (err) {
+    return { ok: false, error: "bridge-offline" };
+  }
+  if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+  const body = await res.json();
+  if (body.count > 0 && !peek) await chrome.storage.local.set({ lastPulled: body.now });
+  return { ok: true, count: body.count, text: body.text, tasks: body.tasks, now: body.now,
+           autoPaste: Boolean(body.auto_paste) };
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || msg.type !== "ai-bridge-mark") return false;
+  chrome.storage.local.set({ lastPulled: msg.now }).then(() => sendResponse({ ok: true }));
+  return true;
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || msg.type !== "ai-bridge-pull") return false;
+  pullResults(Boolean(msg.again), Boolean(msg.peek))
+    .then(sendResponse)
+    .catch((err) => sendResponse({ ok: false, error: String(err) }));
+  return true;
+});

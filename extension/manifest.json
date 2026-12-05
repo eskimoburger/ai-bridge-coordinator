@@ -1,9 +1,15 @@
 {
   "manifest_version": 3,
   "name": "AI-Bridge Sender",
-  "version": "0.1.0",
-  "description": "Send AI-Bridge task blocks from Gemini Enterprise (AiPASS) or Gemini to ~/Downloads/ai-bridge with one click.",
-  "permissions": ["downloads", "contextMenus", "scripting", "activeTab"],
+  "version": "0.3.0",
+  "description": "Send AI-Bridge task blocks from Gemini Enterprise (AiPASS) or Gemini to ~/Downloads/ai-bridge with one click, and pull results back into the chat.",
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "scripting",
+    "activeTab",
+    "storage"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -14,8 +20,13 @@
         "https://vertexaisearch.cloud.google.com/*",
         "https://gemini.google.com/*"
       ],
-      "js": ["content.js"],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*"
   ]
 }

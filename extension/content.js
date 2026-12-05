@@ -63,6 +63,125 @@
     }
   }
 
+  // ------------------------------------------------------------ pull results back into the chat
+
+  function* walkAll(root) {
+    for (const el of root.querySelectorAll("*")) {
+      yield el;
+      if (el.shadowRoot) yield* walkAll(el.shadowRoot);
+    }
+  }
+
+  function deepActive() {
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  }
+
+  const editable = (el) =>
+    el && (el.tagName === "TEXTAREA" || el.isContentEditable) && !el.closest(`[${MARK}]`);
+
+  function findChatInput() {
+    // Prefer the box the user last clicked into; otherwise the lowest visible editable box.
+    const active = deepActive();
+    if (editable(active)) return active;
+    let best = null;
+    for (const el of walkAll(document)) {
+      if (!editable(el) || (el.isContentEditable && el.parentElement && el.parentElement.isContentEditable)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 100 || r.height < 10) continue;
+      if (!best || r.bottom > best.getBoundingClientRect().bottom) best = el;
+    }
+    return best;
+  }
+
+  function insertText(el, text) {
+    el.focus();
+    // execCommand keeps the page's own editor state in sync (it fires the input events it listens to).
+    if (document.execCommand && document.execCommand("insertText", false, text)) return true;
+    if (el.tagName === "TEXTAREA") {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(el, (el.value ? el.value + "\n" : "") + text);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    }
+    return false;
+  }
+
+  function makePullButton() {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.setAttribute(MARK, "pull");
+    btn.title = "ดึงผลงานที่เสร็จจากเครื่องที่บ้านมาวางในช่องแชต (Shift-คลิก = ดึง 24 ชั่วโมงล่าสุดอีกครั้ง)";
+    const idle = "ดึงผล AI-Bridge";
+    btn.textContent = idle;
+    btn.style.cssText = [
+      "position:fixed", "right:20px", "bottom:96px", "z-index:2147483647",
+      "padding:8px 16px", "border-radius:20px", "border:1px solid #1a73e8",
+      "background:#fff", "color:#1a73e8", "font:500 13px/1.4 system-ui,sans-serif",
+      "box-shadow:0 2px 6px rgba(0,0,0,.2)", "cursor:pointer",
+    ].join(";");
+    const say = (text, color) => {
+      btn.textContent = text;
+      btn.style.color = color;
+      btn.style.borderColor = color;
+      clearTimeout(btn._reset);
+      btn._reset = setTimeout(() => say(idle, "#1a73e8"), 8000);
+    };
+
+    // Keep focus in the chat box the user was typing in, so we paste where they expect.
+    btn.addEventListener("mousedown", (event) => event.preventDefault());
+    btn.addEventListener("click", (event) => {
+      const target = findChatInput(); // read before the click moves focus away
+      btn.disabled = true;
+      btn.textContent = "กำลังดึงผล...";
+      chrome.runtime.sendMessage({ type: "ai-bridge-pull", again: event.shiftKey }, async (res) => {
+        btn.disabled = false;
+        if (chrome.runtime.lastError || !res) return say("ติดต่อ extension ไม่ได้ ลองรีโหลดหน้า", "#d93025");
+        if (!res.ok) {
+          return say(res.error === "bridge-offline" ? "สะพานไม่ได้เปิด (results_port)" : `ดึงไม่สำเร็จ: ${res.error}`, "#d93025");
+        }
+        if (!res.count) return say("ยังไม่มีผลใหม่", "#5f6368");
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(res.text);
+          copied = true;
+        } catch (_) {}
+        const pasted = target ? insertText(target, res.text) : false;
+        if (pasted) say(`วางผล ${res.count} งานแล้ว ตรวจแล้วกดส่งเอง`, "#188038");
+        else if (copied) say(`คัดลอกผล ${res.count} งานแล้ว คลิกช่องแชตแล้วกด ⌘V`, "#188038");
+        else say("วางไม่ได้ ลอง Shift-คลิกอีกครั้ง", "#d93025");
+      });
+    });
+    btn._say = say;
+    return btn;
+  }
+
+  const isEmpty = (el) => !(el.tagName === "TEXTAREA" ? el.value : el.textContent).trim();
+
+  // Every 20 s while the tab is visible: look for new results without marking them pulled.
+  // With results_auto_paste on, paste them into an EMPTY chat box (never over your typing) and
+  // mark them pulled; otherwise just show the count on the button. It never presses send.
+  function autoCheck(btn) {
+    if (document.visibilityState !== "visible" || btn.disabled) return;
+    chrome.runtime.sendMessage({ type: "ai-bridge-pull", peek: true }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.ok || !res.count) return;
+      const box = findChatInput();
+      if (res.autoPaste && box && isEmpty(box) && insertText(box, res.text)) {
+        chrome.runtime.sendMessage({ type: "ai-bridge-mark", now: res.now });
+        btn._say(`วางผลใหม่ ${res.count} งานให้แล้ว ตรวจแล้วกดส่งเอง`, "#188038");
+      } else {
+        btn._say(`มีผลใหม่ ${res.count} งาน กดเพื่อวาง`, "#e37400");
+      }
+    });
+  }
+
   setInterval(scan, 1500);
   scan();
+  if (!document.querySelector(`[${MARK}="pull"]`)) {
+    const pull = makePullButton();
+    document.body.appendChild(pull);
+    setInterval(() => autoCheck(pull), 20000);
+    setTimeout(() => autoCheck(pull), 3000);
+  }
 })();

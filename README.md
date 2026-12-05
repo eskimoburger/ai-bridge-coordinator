@@ -299,12 +299,43 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
 - **คลิกขวา:** เลือกข้อความใบงานแล้วคลิกขวา **ส่งเข้า AI-Bridge** ใช้ได้ทุกเว็บ
   เป็นทางสำรองเมื่อหน้าเว็บเปลี่ยนจนปุ่มไม่ขึ้น หรือใบงานไม่ได้อยู่ในบล็อกโค้ด
   (ถ้าเลือกจากข้อความที่ render แล้ว เครื่องหมาย `#` จะหายไป แต่ OpenCode ยังอ่านใบงานได้)
+- **ปุ่มดึงผล AI-Bridge (ลูปนอก):** ปุ่มลอยมุมขวาล่างของหน้า AiPASS / Gemini กดแล้ว extension
+  อ่านสรุปผลงานที่จบใหม่จากสะพาน (`http://127.0.0.1:8765/results`) แล้ววางลงช่องแชต
+  และคัดลอกไว้ใน clipboard ด้วย **ไม่กดส่งให้** คุณอ่านก่อนแล้วกดส่งเอง จากนั้น Skill
+  จะสรุปเป็นภาษาไทยและออกใบงานถัดไป (หรือ `-v2` สำหรับงานที่ไม่ผ่าน)
+  - ต้องตั้ง `results_port: 8765` ใน `config.yaml` แล้วรีสตาร์ทสะพาน
+  - กดครั้งต่อไปได้เฉพาะผลที่ยังไม่เคยดึง ถ้าอยากดึงซ้ำ (24 ชั่วโมงล่าสุด) ให้ Shift-คลิก
+  - สรุปมีสถานะ, จำนวนรอบที่ลอง, ไฟล์ที่แก้, diff (งานที่ผ่าน) หรือท้ายผลเทสต์ (งานที่ไม่ผ่าน)
+    ค่าที่ดูเหมือนความลับถูกปิดเป็น `[redacted:...]` และ path ในเครื่องถูกย่อเป็น `~`
+  - พอร์ตนี้ฟังเฉพาะ `127.0.0.1` อ่านอย่างเดียว ต้องมี header `X-AI-Bridge: 1` และไม่ตอบ CORS
+    เว็บอื่นที่เปิดใน browser จึงอ่านผลไม่ได้ อ่านได้เฉพาะ extension นี้
+  - ดูข้อความเดียวกันในเทอร์มินัลได้ด้วย `python3 scripts/ai_bridge_coordinator.py --results`
+  - extension เช็กผลใหม่เองทุก 20 วินาทีเมื่อเปิดแท็บอยู่ ถ้ามีจะขึ้น "มีผลใหม่ N งาน" บนปุ่ม
+    ถ้าตั้ง `results_auto_paste: true` จะวางลงช่องแชตให้เองเมื่อช่องว่าง (ไม่ทับที่คุณพิมพ์ ไม่กดส่ง)
+
+### โหมดอันตราย: `dangerously_auto_accept`
+
+คล้าย `--dangerously-skip-permissions` ของ Claude: งานที่เทสต์ผ่านจะถูก merge เข้า
+`auto_accept_branch` (ค่าเริ่มต้น `main`) ให้เลยโดยไม่ต้อง `--accept` ค่าเริ่มต้นปิด
+เปิดแล้วสะพานจะพิมพ์คำเตือน `DANGER` ตอนเริ่ม
+
+สิ่งที่ยังกันไว้เสมอแม้เปิดโหมดนี้:
+
+- ต้องมี `verify_command` และต้องผ่าน งานที่ไม่ผ่านไม่ถูก merge
+- merge เฉพาะเมื่อโปรเจกต์ checkout อยู่ที่ `auto_accept_branch` ถ้าคุณสลับไป branch อื่น จะหยุดชั่วคราว
+- checkout ไม่สะอาด หรือ merge แล้ว conflict = ไม่ทำอะไร งานรอให้คนตรวจเหมือนเดิม
+- ไม่ push ขึ้น GitLab/GitHub ตัวกัน secret / คำสั่งอันตราย / `HUMAN_AUTH_ONLY` ทำงานเหมือนเดิม
+- แจ้งเตือนบอก sha ของ merge พร้อมคำสั่งย้อน `git revert -m 1 <sha>` และสรุปผลที่ส่งให้ AiPASS
+  ยังแนบ diff ให้รีวิวย้อนหลัง
+
+ข้อเสีย: เทสต์ผ่านไม่ได้แปลว่าถูกเสมอ (เช่น ลืมแก้ไฟล์ที่ไม่มีเทสต์คุม) ใช้กับ playground ก่อน
 
 ข้อควรรู้:
 
 - ไฟล์ลงเครื่องที่เปิด Chrome ถ้าสะพานรันอยู่คนละเครื่อง ให้ชี้ `extra_inbox` ไปโฟลเดอร์ที่ซิงก์ข้ามเครื่องแทน
-- extension ขอสิทธิ์ `downloads`, `contextMenus`, `scripting`, `activeTab` และอ่านได้เฉพาะหน้า
-  AiPASS / Gemini ไม่ส่งข้อมูลออกนอกเครื่อง ไม่มีไลบรารีภายนอก
+- extension ขอสิทธิ์ `downloads`, `contextMenus`, `scripting`, `activeTab`, `storage` และ
+  `http://127.0.0.1:8765/*` (อ่านผลจากสะพาน) ทำงานเฉพาะหน้า AiPASS / Gemini
+  ไม่ส่งข้อมูลออกนอกเครื่องเอง ไม่มีไลบรารีภายนอก หลังอัปเดตให้กด Reload ที่ `edge://extensions`
 - Chrome ที่องค์กรควบคุมอาจปิด Developer mode (นโยบาย `ExtensionDeveloperModeSettings`)
   ถ้าเปิดไม่ได้ ต้องขอ admin หรือใช้ Chrome profile ส่วนตัว
 - ถ้ารันสะพานผ่าน launchd macOS อาจกันไม่ให้อ่าน `~/Downloads` ให้เพิ่ม python ใน
@@ -338,6 +369,11 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
 | `worker_command` | คำสั่งรันงาน (`{task_file}`, `{outbox_dir}`, `{work_dir}`, `{repo_dir}`, `{task_id}`, `{model}` — quote ให้อัตโนมัติ) | ปรับตามเครื่อง |
 | `model` | ชื่อโมเดลฟรีที่ใช้เป็นตัวทำ (ส่งผ่าน `{model}`) | ใส่รุ่นที่คุณมีสิทธิ์ |
 | `notify_channel` | แจ้งเตือนเมื่อจบงาน: `none` / `mac` / `webhook` (คั่นด้วย `,`) | `mac` |
+| `results_auto_paste` | extension วางผลใหม่ลงช่องแชตเองเมื่อช่องว่าง (ไม่กดส่ง) | `false` |
+| `results_diff_chars` | ตัด diff ในสรุปผลต่องานที่กี่ตัวอักษร (ถ้าถูกตัดจะบอกไว้) | `20000` |
+| `dangerously_auto_accept` | **อันตราย** merge งานที่เทสต์ผ่านให้เลยโดยไม่มีคนตรวจ | `false` |
+| `auto_accept_branch` | branch เดียวที่ auto-accept ยอม merge เข้า | `main` |
+| `results_port` | พอร์ต (127.0.0.1) ที่ปุ่มดึงผลใน extension อ่าน `0` = ปิด | `8765` |
 | `notify_webhook` | URL สำหรับ `webhook` เช่น `https://ntfy.sh/<topic>` (ส่งเข้ามือถือผ่านแอป ntfy) | - |
 | `vault_path` | (ไม่บังคับ) คลังโน้ตที่จะเชื่อมลิงก์ `AI-Bridge/vault` | `./simple-brain-vault` |
 

@@ -761,6 +761,54 @@ def stale_lanes(cfg: dict) -> list[str]:
     )
 
 
+def _truthy(cfg: dict, key: str) -> bool:
+    return str(cfg.get(key, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def auto_accept_problem(cfg: dict) -> str | None:
+    """Why dangerous auto-accept cannot run right now, or None when it may."""
+    if not _truthy(cfg, "dangerously_auto_accept"):
+        return "off"
+    if not str(cfg.get("verify_command", "") or "").strip():
+        return "verify_command is not set, so nothing proves the work is right"
+    repo = _project_repo(cfg)
+    if repo is None:
+        return "project_repo is not set"
+    want = str(cfg.get("auto_accept_branch", "main") or "main")
+    have = _git(["branch", "--show-current"], repo).stdout.strip()
+    if have != want:
+        return f"project is on branch {have or '(detached)'!r}, auto-accept only merges into {want!r}"
+    return None
+
+
+def auto_accept(cfg: dict, run: dict) -> None:
+    """DANGEROUS, opt-in: merge a passing task into the project without a human review.
+
+    Only runs for status ``done`` (verify passed), only into ``auto_accept_branch``, never on a
+    dirty checkout or a conflict (those stay pending for a person). Never pushes. The merge
+    commit is recorded so it can be undone with ``git revert -m 1 <sha>``.
+    """
+    if run.get("status") != "done" or not run.get("branch"):
+        return
+    problem = auto_accept_problem(cfg)
+    if problem == "off":
+        return
+    if problem:
+        run["auto_accept"] = {"skipped": problem}
+        return
+    prefix = str(cfg.get("branch_prefix", "bridge/") or "bridge/")
+    task_id = run["branch"][len(prefix):] if run["branch"].startswith(prefix) else run["task_id"]
+    try:
+        with _GIT_LOCK:
+            accept_task(cfg, task_id)
+            sha = _git(["rev-parse", "HEAD"], _project_repo(cfg)).stdout.strip()[:12]
+    except Exception as exc:  # conflict, dirty checkout, ...: leave it for a person
+        run["auto_accept"] = {"skipped": str(exc).splitlines()[0]}
+        return
+    _record_review(cfg, run["branch"], f"auto-accepted {sha}")
+    run["auto_accept"] = {"merged": sha}
+
+
 def scan_once(cfg: dict, quiet: bool = False) -> dict:
     """Dispatch until the inbox is empty and every lane is idle.
 
@@ -799,7 +847,9 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                 finished, _ = wait(list(running), timeout=5, return_when=FIRST_COMPLETED)
                 for future in finished:
                     running.pop(future)
-                    runs.append(future.result())
+                    run = future.result()
+                    auto_accept(cfg, run)
+                    runs.append(run)
         except KeyboardInterrupt:
             killed = stop_all_workers()
             print(f"[coordinator] stopping: killed {killed} running lane(s)", file=sys.stderr)
@@ -850,7 +900,12 @@ def notify_messages(summary: dict) -> list[tuple[str, str]]:
         status = run.get("status", "?")
         task = run.get("task_id") or Path(run.get("task", "?")).stem
         msg = _STATUS_TH.get(status, status)
-        if status == "done" and run.get("branch"):
+        auto = run.get("auto_accept") or {}
+        if auto.get("merged"):
+            msg += f" — merge เข้าโปรเจกต์ให้แล้ว (ย้อน: git revert -m 1 {auto['merged']})"
+        elif status == "done" and run.get("branch"):
+            if auto.get("skipped"):
+                msg += " — auto-accept ข้าม ต้องตรวจเอง"
             msg += f" — ตรวจรับ: --accept {task}"
         out.append((f"AI-Bridge: {task}", msg))
     for item in summary.get("rejected", []):
@@ -899,6 +954,210 @@ def notify(cfg: dict, summary: dict) -> int:
             except Exception as exc:  # a notification must never stop the bridge
                 print(f"[notify] {channel} failed: {exc}", file=sys.stderr)
     return sent
+
+
+# --------------------------------------------------------------------------- results back to the planner
+
+STATUSES = ("done", "verify-failed", "no-evidence", "timeout", "failed", "error", "rejected", "interrupted")
+RESULTS_MAX_TASKS = 8
+RESULTS_PATCH_CHARS = 20000  # default for results_diff_chars; a reviewer must see the whole change
+RESULTS_LOG_CHARS = 2000
+
+_STATUS_EN = {
+    "done": "Tests passed. Committed on branch {branch}; waiting for the user to review and run --accept.",
+    "verify-failed": "Tests failed. Nothing was committed.",
+    "no-evidence": "The worker changed nothing.",
+    "timeout": "The worker ran out of time and was stopped.",
+    "failed": "The worker crashed.",
+    "error": "The bridge hit an error while running the task.",
+    "rejected": "The bridge refused the task file because it broke a safety rule "
+                "(secret, email, internal address, local path or destructive command).",
+    "interrupted": "The bridge was stopped while the task was running.",
+}
+
+
+def _tail(text: str, limit: int) -> str:
+    return text if len(text) <= limit else "...(cut)...\n" + text[-limit:]
+
+
+def _head(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "\n...(cut)..."
+
+
+def _diffstat(patch: str) -> list[str]:
+    stats: dict[str, list[int]] = {}
+    current = None
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            current = line.split(" b/", 1)[-1]
+            stats[current] = [0, 0]
+        elif current and line.startswith("+") and not line.startswith("+++"):
+            stats[current][0] += 1
+        elif current and line.startswith("-") and not line.startswith("---"):
+            stats[current][1] += 1
+    return [f"{name} (+{add} -{rem})" for name, (add, rem) in stats.items()]
+
+
+def _outbox_results(cfg: dict) -> dict[str, tuple[dict, Path]]:
+    """``task file name -> (result.json, outbox folder)``, newest run wins."""
+    found: dict[str, tuple[dict, Path, float]] = {}
+    outbox = _dir(cfg, "outbox_dir", "outbox")
+    if not outbox.is_dir():
+        return {}
+    for path in outbox.glob("*/result.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            mtime = path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        name = str(data.get("task", ""))
+        if name and (name not in found or mtime > found[name][2]):
+            found[name] = (data, path.parent, mtime)
+    return {k: (v[0], v[1]) for k, v in found.items()}
+
+
+def finished_since(cfg: dict, since: float) -> list[dict]:
+    """Tasks whose ``done/`` record is newer than ``since`` (epoch seconds), newest first."""
+    done = _dir(cfg, "done_dir", "done")
+    if not done.is_dir():
+        return []
+    items = []
+    for path in done.glob("*.md"):
+        parts = path.name[:-3].rsplit(".", 1)
+        if len(parts) != 2 or parts[1] not in STATUSES:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > since:
+            items.append({"name": parts[0], "status": parts[1], "finished": mtime})
+    items.sort(key=lambda item: item["finished"], reverse=True)
+    items = items[:RESULTS_MAX_TASKS]
+    runs = _outbox_results(cfg)
+    for item in items:
+        data, folder = runs.get(item["name"] + ".md", ({}, None))
+        item["result"] = data if data.get("status") == item["status"] else {}
+        item["outbox"] = folder if item["result"] else None
+        item["review"] = _review_outcome(cfg, item["name"], item["finished"])
+    return items
+
+
+def format_results(items: list[dict], repo: Path | None = None,
+                   diff_chars: int = RESULTS_PATCH_CHARS) -> str:
+    """Plain text for the planner chat. Secret-shaped values and home paths are redacted."""
+    if not items:
+        return ""
+    out = [f"AI-Bridge results ({len(items)} task{'s' if len(items) != 1 else ''})",
+           "Summarize these for me in Thai and suggest the next step for each task."]
+    for item in reversed(items):  # oldest first reads naturally
+        result, folder, status = item["result"], item["outbox"], item["status"]
+        out.append("")
+        out.append(f"## {item['name']}: {status}")
+        branch = result.get("branch", "bridge/" + item["name"])
+        line = _STATUS_EN.get(status, status).format(branch=branch)
+        review = item.get("review")
+        if review and review.startswith("auto-accepted"):
+            sha = review.split()[-1]
+            line = (f"Tests passed and the bridge AUTO-ACCEPTED it (dangerous mode, no human review): "
+                    f"{branch} was merged into the project as {sha}. Please review the diff now; "
+                    f"to undo, the user runs: git revert -m 1 {sha}")
+        elif review == "accepted":
+            line = f"Tests passed. The user accepted it: {branch} was merged into the project."
+        elif review == "rejected":
+            gone = f"the user REJECTED it: {branch} was discarded and none of it is in the project."
+            line = f"Tests passed, but {gone}" if status == "done" else f"{line} Then {gone}"
+        elif status == "done" and repo is not None and not _branch_exists(repo, branch):
+            line = f"Tests passed. Branch {branch} is no longer pending (accepted or rejected before this was tracked)."
+        attempts = result.get("attempts")
+        if attempts and attempts > 1:
+            line += f" Attempts: {attempts} (the bridge fed failing test output back to the worker)."
+        out.append(f"- {line}")
+        if folder is None:
+            continue
+        patch_file = folder / "changes.patch"
+        patch = patch_file.read_text(encoding="utf-8", errors="replace") if patch_file.is_file() else ""
+        if patch:
+            out.append("- Changed files: " + ", ".join(_diffstat(patch)))
+        if status == "done" and patch and (not review or review.startswith("auto-accepted")):
+            out += ["", "```diff", _head(patch, diff_chars).replace("```", "` ` `"), "```"]
+            if len(patch) > diff_chars:
+                out.append(f"- The diff above was cut at {diff_chars} of {len(patch)} characters; "
+                           f"the full patch is outbox/{folder.name}/changes.patch.")
+        log_file = folder / "verify.log"
+        if status == "verify-failed" and log_file.is_file():
+            log = log_file.read_text(encoding="utf-8", errors="replace")
+            out += ["- Last test output:", "", "```text",
+                    _tail(log.strip(), RESULTS_LOG_CHARS).replace("```", "` ` `"), "```"]
+    text = "\n".join(out).replace(str(Path.home()), "~")
+    return redact_secrets(text) + "\n"
+
+
+def make_results_server(cfg: dict, port: int):
+    """Read-only HTTP server on 127.0.0.1 for the browser extension.
+
+    Only ``GET /results?since=<epoch>`` and ``GET /health``. It sends no CORS headers, requires
+    an ``X-AI-Bridge: 1`` header (a cross-site page cannot send one without a preflight we never
+    answer), accepts only extension or empty Origins, and checks Host against DNS rebinding.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: dict) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802 (http.server API)
+            bound = self.server.server_address[1]
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin", "")
+            if host not in (f"127.0.0.1:{bound}", f"localhost:{bound}"):
+                return self._send(403, {"error": "bad host"})
+            if origin and not origin.startswith(("chrome-extension://", "moz-extension://")):
+                return self._send(403, {"error": "bad origin"})
+            if self.headers.get("X-AI-Bridge") != "1":
+                return self._send(403, {"error": "missing X-AI-Bridge header"})
+            url = urlparse(self.path)
+            if url.path == "/health":
+                return self._send(200, {"ok": True})
+            if url.path != "/results":
+                return self._send(404, {"error": "not found"})
+            try:
+                since = float(parse_qs(url.query).get("since", ["0"])[0])
+            except ValueError:
+                return self._send(400, {"error": "since must be a number"})
+            now = time.time()
+            if since <= 0:
+                since = now - 24 * 3600
+            items = finished_since(cfg, since)
+            self._send(200, {"now": now, "count": len(items), "text": format_results(items, _project_repo(cfg), _int(cfg, "results_diff_chars", RESULTS_PATCH_CHARS)),
+                             "auto_paste": _truthy(cfg, "results_auto_paste"),
+                             "tasks": [{"name": i["name"], "status": i["status"]} for i in items]})
+
+        def log_message(self, fmt, *args):  # keep launchd's log quiet
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def start_results_server(cfg: dict):
+    port = _int(cfg, "results_port", 0)
+    if port <= 0:
+        return None
+    try:
+        server = make_results_server(cfg, port)
+    except OSError as exc:
+        print(f"warning: results server not started on 127.0.0.1:{port}: {exc}", file=sys.stderr)
+        return None
+    threading.Thread(target=server.serve_forever, name="results-server", daemon=True).start()
+    print(f"results server = http://127.0.0.1:{port}/results")
+    return server
 
 
 # --------------------------------------------------------------------------- review
@@ -967,6 +1226,7 @@ def accept_task(cfg: dict, task_id: str, force: bool = False) -> str:
         raise RuntimeError(f"merge of {branch} conflicts; nothing changed. Resolve by hand:\n"
                            f"  cd {repo} && git merge {branch}")
     _cleanup(cfg, repo, branch, worktree, force=False)
+    _record_review(cfg, branch, "accepted")
     return f"merged {branch} into {_git(['branch', '--show-current'], repo).stdout.strip()} and removed it"
 
 
@@ -974,7 +1234,30 @@ def reject_task(cfg: dict, task_id: str) -> str:
     """Throw a bridge branch away: remove its worktree, lane folder and branch."""
     repo, branch, worktree = _review_target(cfg, task_id)
     _cleanup(cfg, repo, branch, worktree, force=True)
+    _record_review(cfg, branch, "rejected")
     return f"removed {branch}"
+
+
+def _record_review(cfg: dict, branch: str, outcome: str) -> None:
+    """Leave ``done/<name>.review`` so results can say accepted vs rejected. Best effort."""
+    prefix = str(cfg.get("branch_prefix", "bridge/") or "bridge/")
+    name = branch[len(prefix):] if branch.startswith(prefix) else branch.rsplit("/", 1)[-1]
+    try:
+        done = _dir(cfg, "done_dir", "done")
+        done.mkdir(parents=True, exist_ok=True)
+        (done / f"{name}.review").write_text(outcome + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"warning: could not record review of {branch}: {exc}", file=sys.stderr)
+
+
+def _review_outcome(cfg: dict, name: str, finished: float) -> str | None:
+    path = _dir(cfg, "done_dir", "done") / f"{name}.review"
+    try:
+        if path.stat().st_mtime >= finished:
+            return path.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        pass
+    return None
 
 
 def pending_tasks(cfg: dict) -> list[dict]:
@@ -1060,7 +1343,9 @@ def main() -> int:
     group.add_argument("--pending", action="store_true", help="list bridge branches waiting for review")
     group.add_argument("--accept", metavar="TASK", help="merge bridge/TASK into the project, then remove it")
     group.add_argument("--reject", metavar="TASK", help="delete bridge/TASK and its worktree")
+    group.add_argument("--results", action="store_true", help="print recent results as text for the planner chat")
     parser.add_argument("--force", action="store_true", help="with --accept: merge even if the task did not finish 'done'")
+    parser.add_argument("--hours", type=float, default=24, help="with --results: how far back to look")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     args = parser.parse_args()
 
@@ -1073,6 +1358,11 @@ def main() -> int:
         print(f"config not found: {cfg_path} (copy config.example.yaml -> config.yaml)")
         return 2
     cfg = load_config(cfg_path)
+    if args.results:
+        text = format_results(finished_since(cfg, time.time() - args.hours * 3600), _project_repo(cfg),
+                              _int(cfg, "results_diff_chars", RESULTS_PATCH_CHARS))
+        print(text or f"no results in the last {args.hours:g} hours")
+        return 0
     if args.pending or args.accept or args.reject:
         try:
             if args.pending:
@@ -1109,6 +1399,16 @@ def main() -> int:
         if args.once:
             scan_once(cfg)
             return 0
+        start_results_server(cfg)
+        problem = auto_accept_problem(cfg)
+        if problem != "off":
+            print("!" * 70, file=sys.stderr)
+            print("DANGER: dangerously_auto_accept is ON. Passing tasks are merged into "
+                  f"{cfg.get('auto_accept_branch', 'main')} with no human review (never pushed).",
+                  file=sys.stderr)
+            if problem:
+                print(f"         ...but it is paused: {problem}", file=sys.stderr)
+            print("!" * 70, file=sys.stderr)
         interval = max(1, _int(cfg, "poll_seconds", 20))
         while True:
             summary = scan_once(cfg, quiet=True)

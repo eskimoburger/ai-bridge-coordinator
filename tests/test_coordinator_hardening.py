@@ -597,3 +597,165 @@ def test_retry_prompt_redacts_secrets_and_cuts_long_logs(tmp_path):
     assert secret not in text and mail not in text and "[redacted:api_key]" in text
     assert "earlier output cut" in text and len(text) < 7000
     assert text.count("```") == 2  # the log cannot close our fence early
+
+
+# --------------------------------------------------------------------------- results back to the planner
+
+def test_results_text_covers_done_failed_and_rejected(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    (_inbox(cfg) / "bad.md").write_text("ลบด้วย rm -rf /", encoding="utf-8")
+    coord.scan_once(cfg)
+    items = coord.finished_since(cfg, 0)
+    assert {(i["name"], i["status"]) for i in items} == {("fix-add", "done"), ("bad", "rejected")}
+    text = coord.format_results(items, repo)
+    assert text.startswith("AI-Bridge results (2 tasks)")
+    assert "## fix-add: done" in text and "waiting for the user to review and run --accept" in text
+    assert "app.py (+1 -1)" in text and "```diff" in text
+    assert "## bad: rejected" in text and "safety rule" in text
+    assert str(Path.home()) not in text
+    coord.accept_task(cfg, "fix-add")
+    after = coord.format_results(coord.finished_since(cfg, 0), repo)
+    assert "The user accepted it" in after and "```diff" not in after
+
+
+def test_results_text_says_when_a_task_was_rejected(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    coord.reject_task(cfg, "fix-add")
+    text = coord.format_results(coord.finished_since(cfg, 0), repo)
+    assert "REJECTED" in text and "none of it is in the project" in text and "```diff" not in text
+    assert coord.finished_since(cfg, time.time() + 60) == []
+
+
+def test_results_text_shows_failing_test_output(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _fixer(tmp_path, fix=False), project_repo=str(repo),
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / "a.md").write_text("งาน A", encoding="utf-8")
+    coord.scan_once(cfg)
+    text = coord.format_results(coord.finished_since(cfg, 0), repo)
+    assert "## a: verify-failed" in text and "Last test output" in text and "assert" in text
+
+
+def _get(port: int, path: str, headers: dict) -> tuple[int, dict]:
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", path, headers=headers)
+    resp = conn.getresponse()
+    body = json.loads(resp.read().decode("utf-8"))
+    conn.close()
+    return resp.status, body
+
+
+def test_results_server_answers_only_the_extension(tmp_path):
+    import threading
+    repo, cfg, run = _done_task(tmp_path)
+    server = coord.make_results_server(cfg, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    good = {"Host": f"127.0.0.1:{port}", "X-AI-Bridge": "1",
+            "Origin": "chrome-extension://abcdefghijklmnop"}
+    try:
+        status, body = _get(port, "/results?since=0", good)
+        assert status == 200 and body["count"] == 1 and "## fix-add: done" in body["text"]
+        assert body["tasks"] == [{"name": "fix-add", "status": "done"}]
+        status, body = _get(port, f"/results?since={body['now']}", good)
+        assert status == 200 and body["count"] == 0 and body["text"] == ""
+        assert _get(port, "/results", {**good, "X-AI-Bridge": ""})[0] == 403
+        assert _get(port, "/results", {**good, "Origin": "https://evil.example"})[0] == 403
+        assert _get(port, "/results", {**good, "Host": f"evil.example:{port}"})[0] == 403
+        assert _get(port, "/results?since=abc", good)[0] == 400
+        assert _get(port, "/nope", good)[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_results_server_is_off_by_default(tmp_path):
+    assert coord.start_results_server(_cfg(tmp_path, "true")) is None
+
+
+# --------------------------------------------------------------------------- dangerous auto-accept
+
+def _auto_cfg(tmp_path, **extra):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _fixer(tmp_path, fix=True), project_repo=str(repo),
+               working_dir=str(tmp_path / "work"), dangerously_auto_accept=True,
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider", **extra)
+    return repo, cfg
+
+
+def test_auto_accept_is_off_by_default(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    assert "auto_accept" not in run
+    assert _git_out(repo, "branch", "--list", "bridge/fix-add").strip()
+
+
+def test_auto_accept_merges_passing_work_and_says_how_to_undo(tmp_path):
+    repo, cfg = _auto_cfg(tmp_path)
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add\n\nfix it", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    run = summary["runs"][0]
+    sha = run["auto_accept"]["merged"]
+    assert "a + b" in (repo / "app.py").read_text()
+    assert not _git_out(repo, "branch", "--list", "bridge/fix-add").strip()
+    assert _git_out(repo, "rev-parse", "HEAD").strip().startswith(sha)
+    msg = dict(coord.notify_messages(summary))["AI-Bridge: fix-add"]
+    assert f"git revert -m 1 {sha}" in msg
+    text = coord.format_results(coord.finished_since(cfg, 0), repo)
+    assert "AUTO-ACCEPTED" in text and f"git revert -m 1 {sha}" in text and "```diff" in text
+
+
+def test_auto_accept_never_merges_failing_work(tmp_path):
+    repo, cfg = _auto_cfg(tmp_path)
+    cfg["worker_command"] = _fixer(tmp_path, fix=False)
+    (_inbox(cfg) / "a.md").write_text("งาน A", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "verify-failed" and "auto_accept" not in run
+    assert "a - b" in (repo / "app.py").read_text()
+
+
+def test_auto_accept_needs_a_verify_command(tmp_path):
+    repo, cfg = _auto_cfg(tmp_path)
+    cfg.pop("verify_command")
+    (_inbox(cfg) / "fix-add.md").write_text("fix", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert "verify_command" in run["auto_accept"]["skipped"]
+    assert "a - b" in (repo / "app.py").read_text()
+
+
+def test_auto_accept_only_merges_into_the_named_branch(tmp_path):
+    repo, cfg = _auto_cfg(tmp_path)
+    subprocess.run(["git", "checkout", "-qb", "feature"], cwd=repo, check=True)
+    (_inbox(cfg) / "fix-add.md").write_text("fix", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert "feature" in run["auto_accept"]["skipped"]
+    assert _git_out(repo, "branch", "--list", "bridge/fix-add").strip()
+    msg = dict(coord.notify_messages({"runs": [run]}))["AI-Bridge: fix-add"]
+    assert "--accept fix-add" in msg
+
+
+def test_auto_accept_leaves_conflicts_for_a_person(tmp_path):
+    repo, cfg = _auto_cfg(tmp_path)
+    # the project moves on while the lane works, touching the same line
+    worker = _script(tmp_path, "slow.py",
+        "import pathlib, subprocess\n"
+        f"repo = {str(repo)!r}\n"
+        "pathlib.Path(repo, 'app.py').write_text('def add(a, b):\\n    return b + a  # main\\n')\n"
+        "subprocess.run(['git', 'commit', '-qam', 'main moved'], cwd=repo, check=True)\n"
+        "pathlib.Path('app.py').write_text('def add(a, b):\\n    return a + b  # lane\\n')\n")
+    cfg["worker_command"] = worker
+    (_inbox(cfg) / "fix-add.md").write_text("fix", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "done" and "conflict" in run["auto_accept"]["skipped"]
+    assert "# main" in (repo / "app.py").read_text()
+    assert _git_out(repo, "status", "--porcelain").strip() == ""
+    assert _git_out(repo, "branch", "--list", "bridge/fix-add").strip()
+
+
+def test_results_diff_limit_says_when_it_cut(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    items = coord.finished_since(cfg, 0)
+    full = coord.format_results(items, repo)
+    assert "was cut" not in full
+    short = coord.format_results(items, repo, diff_chars=50)
+    assert "was cut at 50 of" in short and "outbox/fix-add/changes.patch" in short

@@ -82,6 +82,21 @@ model: example-free-model
 notify_channel: none
 # notify_webhook: https://ntfy.sh/my-secret-bridge-topic
 
+# ลูปนอก: ปุ่ม "ดึงผล AI-Bridge" ใน extension อ่านสรุปผลจากพอร์ตนี้แล้ววางลงแชต AiPASS ให้คุณกดส่งเอง
+# ฟังเฉพาะ 127.0.0.1 อ่านอย่างเดียว (0 = ปิด) extension ตั้งไว้ที่ 8765
+results_port: 0
+# ให้ extension วางผลใหม่ลงช่องแชต AiPASS เองเมื่อช่องว่าง (ไม่กดส่งให้) false = แค่ขึ้นตัวเลขบนปุ่ม
+results_auto_paste: false
+# ตัด diff ในสรุปผลที่ส่งให้ AiPASS ที่กี่ตัวอักษรต่องาน (โหมด auto-accept ควรให้เห็นครบ)
+results_diff_chars: 20000
+
+# !!! โหมดอันตราย (เหมือน --dangerously-skip-permissions ของ Claude) ค่าเริ่มต้นปิด !!!
+# งานที่เทสต์ผ่าน (done) ถูก merge เข้า auto_accept_branch ให้เลยโดยไม่มีคนตรวจ
+# ยังปลอดภัยระดับหนึ่ง: ต้องมี verify_command, merge เฉพาะเมื่อโปรเจกต์อยู่บน auto_accept_branch,
+# checkout ไม่สะอาดหรือ conflict = ไม่ merge (รอคนตรวจ), ไม่ push ขึ้น remote, ย้อนได้ด้วย git revert -m 1 <sha>
+dangerously_auto_accept: false
+auto_accept_branch: main
+
 # (ไม่บังคับ) โฟลเดอร์คลังโน้ตที่จะเชื่อมเข้ามาในสะพาน
 # ถ้าใส่ ระบบจะสร้างลิงก์ AI-Bridge/vault -> พาธนี้ให้อัตโนมัติ
 # vault_path: ./simple-brain-vault
