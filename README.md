@@ -209,6 +209,9 @@ model: opencode/deepseek-v4.1-flash-free
 
 - ทุกงานได้ worktree ที่ `working/<run-id>/repo` บน branch `bridge/<run-id>` จาก `worktree_base`
 - ตัวทำรันใน worktree นั้น (`{repo_dir}`) — ไม่ต้องใส่ `-w` ให้ OpenCode
+- ถ้าตั้ง `setup_command` ไว้ ระบบรันใน worktree ก่อนตัวทำเริ่ม ครั้งเดียวต่องาน (เช่น
+  `cd frontend && npm ci` เพราะ worktree ใหม่ไม่มี `node_modules`) ถ้าไม่ผ่าน งานจบเป็น `error`
+  ไม่เรียกตัวทำ และท้าย `setup.log` ถูกส่งกลับในผลลัพธ์ ไฟล์ที่ setup สร้างควรอยู่ใน `.gitignore`
 - เสร็จแล้วระบบเขียน `outbox/<run-id>/changes.patch` (รวมไฟล์ใหม่ ไม่รวม `__pycache__`
   / `node_modules`) และ `git-status.txt` แล้วรัน `verify_command` ใน worktree
 - ถ้า verify ไม่ผ่านและตั้ง `max_retries` ไว้ (เช่น `2`) ระบบส่งท้าย `verify.log` กลับให้ตัวทำแก้งานเดิมต่อ
@@ -367,6 +370,8 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
 | `project_repo` | (ไม่บังคับ) git repo ที่จะแตก worktree ต่องาน | — |
 | `worktree_base` | commit/branch ตั้งต้นของ worktree | `HEAD` |
 | `branch_prefix` | คำนำหน้าชื่อ branch ของแต่ละงาน | `bridge/` |
+| `setup_command` | (ไม่บังคับ) เตรียม worktree ก่อนตัวทำเริ่ม ครั้งเดียวต่องาน | `cd frontend && npm ci` |
+| `setup_minutes` | เวลาสูงสุดของ `setup_command` | `10` |
 | `verify_command` | (ไม่บังคับ) คำสั่งตรวจผลใน worktree ต้อง exit 0 จึงนับว่า done | `python -m pytest -q` |
 | `verify_minutes` | เวลาสูงสุดของ `verify_command` | `10` |
 | `max_retries` | verify ไม่ผ่านแล้วส่ง error กลับให้ตัวทำแก้ต่อได้กี่รอบ (`0` = ไม่ลองซ้ำ) | `2` |

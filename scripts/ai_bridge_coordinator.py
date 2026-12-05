@@ -517,6 +517,9 @@ def run_task(task_name: str, run_id: str, work_dir: Path, cfg: dict) -> dict:
     """Run one claimed task end to end. Never raises; failures become a status."""
     result: dict = {"task": task_name, "task_id": run_id, "status": "failed"}
     try:
+        repo = _project_repo(cfg)
+        if repo is not None:  # recorded up front so even refused tasks are tied to their project
+            result["project"] = str(repo)
         _run_task(result, work_dir, cfg)
     except Interrupted:
         result["status"] = "interrupted"
@@ -578,6 +581,11 @@ def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
         result["status"] = "rejected"
         result["error"] = "worker_command contains a destructive instruction"
         return
+    raw_setup = str(cfg.get("setup_command", "") or "").strip()
+    if raw_setup and find_dangerous(raw_setup):
+        result["status"] = "rejected"
+        result["error"] = "setup_command contains a destructive instruction"
+        return
 
     repo = _project_repo(cfg)
     cwd = work_dir
@@ -601,6 +609,19 @@ def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
     env.update({f"BRIDGE_{k.upper()}": str(v) for k, v in values.items()})
     cmd = fill_placeholders(raw_cmd, values)
     result["command"] = cmd
+
+    if raw_setup:
+        # Prepare the fresh checkout (install dependencies and so on) once, before the worker.
+        # The log stays outside the outbox so it never counts as worker evidence.
+        scmd = fill_placeholders(raw_setup, values)
+        slog = work_dir / "setup.log"
+        src, stimed_out = run_shell(scmd, cwd, _int(cfg, "setup_minutes", 10) * 60 or None, slog, env)
+        result["setup"] = {"command": scmd, "returncode": src, "timed_out": stimed_out}
+        if src != 0:
+            shutil.copy2(str(slog), str(outbox / "setup.log"))
+            result["status"] = "error"
+            result["error"] = "setup_command " + ("timed out" if stimed_out else f"failed with exit code {src}")
+            return
 
     timeout = _int(cfg, "round_seconds", 0) or _int(cfg, "round_minutes", 0) * 60 or None
     verify = str(cfg.get("verify_command", "") or "").strip()
@@ -737,6 +758,7 @@ def intake(cfg: dict, rejected: list, auth_required: list) -> list[Path]:
             if secrets or danger:
                 reasons = sorted({label for label, _ in secrets} | {label for label, _ in danger})
                 _move_to(task, done, f"{task.stem}.rejected.md")
+                _record_refusal(cfg, done, task.stem, reasons)
                 rejected.append({"task": task.name, "reasons": reasons})
             elif _human_auth(cfg, text):
                 _move_to(task, approve, task.name)
@@ -997,6 +1019,16 @@ def _head(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "\n...(cut)..."
 
 
+def _gutter(text: str) -> str:
+    """Prefix every line with │ so chat editors keep it verbatim.
+
+    Planner chats (AiPASS uses ProseMirror) apply markdown input rules to pasted lines: a line
+    starting with "+ " or "- " becomes a bullet and loses the sign, "--- " becomes a rule, and code
+    fences are not kept. A leading │ stops every one of those rules.
+    """
+    return "\n".join("│" + line for line in text.splitlines())
+
+
 def _diffstat(patch: str) -> list[str]:
     stats: dict[str, list[int]] = {}
     current = None
@@ -1032,7 +1064,8 @@ def _outbox_results(cfg: dict) -> dict[str, tuple[dict, Path]]:
 def finished_since(cfg: dict, since: float) -> list[dict]:
     """Tasks whose ``done/`` record is newer than ``since`` (epoch seconds), newest first.
 
-    Runs recorded for a different ``project_repo`` are left out.
+    When ``project_repo`` is set, only runs recorded for that project are kept. Runs that
+    recorded no project (made before the bridge stored one) are left out too.
     """
     done = _dir(cfg, "done_dir", "done")
     if not done.is_dir():
@@ -1056,7 +1089,12 @@ def finished_since(cfg: dict, since: float) -> list[dict]:
         data, folder = runs.get(item["name"] + ".md", ({}, None))
         item["result"] = data if data.get("status") == item["status"] else {}
         project = item["result"].get("project")
-        if project and repo is not None and Path(project) != repo:
+        if item["status"] == "rejected" and not item["result"]:
+            # refused at the inbox: it never ran, so its project is in the refusal record
+            refusal = _refusal(done, item["name"])
+            item["reasons"] = [str(r) for r in refusal.get("reasons", [])]
+            project = refusal.get("project")
+        if repo is not None and (not project or Path(project) != repo):
             continue
         item["outbox"] = folder if item["result"] else None
         item["review"] = _review_outcome(cfg, item["name"], item["finished"])
@@ -1095,6 +1133,10 @@ def format_results(items: list[dict], repo: Path | None = None,
         attempts = result.get("attempts")
         if attempts and attempts > 1:
             line += f" Attempts: {attempts} (the bridge fed failing test output back to the worker)."
+        if status in ("error", "failed") and result.get("error"):
+            line += f" Detail: {result['error']}."
+        if item.get("reasons"):
+            line += " Rule: " + ", ".join(item["reasons"]) + "."
         out.append(f"- {line}")
         if folder is None:
             continue
@@ -1103,15 +1145,21 @@ def format_results(items: list[dict], repo: Path | None = None,
         if patch:
             out.append("- Changed files: " + ", ".join(_diffstat(patch)))
         if status == "done" and patch and (not review or review.startswith("auto-accepted")):
-            out += ["", "```diff", _head(patch, diff_chars).replace("```", "` ` `"), "```"]
+            out += ["- Diff (every line starts with │, then + added, - removed, or a space for unchanged):",
+                    _gutter(_head(patch, diff_chars))]
             if len(patch) > diff_chars:
                 out.append(f"- The diff above was cut at {diff_chars} of {len(patch)} characters; "
                            f"the full patch is outbox/{folder.name}/changes.patch.")
         log_file = folder / "verify.log"
         if status == "verify-failed" and log_file.is_file():
             log = log_file.read_text(encoding="utf-8", errors="replace")
-            out += ["- Last test output:", "", "```text",
-                    _tail(log.strip(), RESULTS_LOG_CHARS).replace("```", "` ` `"), "```"]
+            out += ["- Last test output (every line starts with │):",
+                    _gutter(_tail(log.strip(), RESULTS_LOG_CHARS))]
+        setup_log = folder / "setup.log"
+        if status == "error" and setup_log.is_file():
+            log = setup_log.read_text(encoding="utf-8", errors="replace")
+            out += ["- Last setup_command output (every line starts with │):",
+                    _gutter(_tail(log.strip(), RESULTS_LOG_CHARS))]
     text = "\n".join(out).replace(str(Path.home()), "~")
     return redact_secrets(text) + "\n"
 
@@ -1259,6 +1307,24 @@ def reject_task(cfg: dict, task_id: str) -> str:
     _cleanup(cfg, repo, branch, worktree, force=True)
     _record_review(cfg, branch, "rejected")
     return f"removed {branch}"
+
+
+def _record_refusal(cfg: dict, done: Path, stem: str, reasons: list) -> None:
+    """Leave ``done/<stem>.rejected.json`` so results can tie a refused task to its project."""
+    repo = _project_repo(cfg)
+    record = {"reasons": reasons, "project": str(repo) if repo is not None else ""}
+    try:
+        (done / f"{stem}.rejected.json").write_text(json.dumps(record), encoding="utf-8")
+    except OSError as exc:
+        print(f"warning: could not record refusal of {stem}: {exc}", file=sys.stderr)
+
+
+def _refusal(done: Path, name: str) -> dict:
+    try:
+        data = json.loads((done / f"{name}.rejected.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _record_review(cfg: dict, branch: str, outcome: str) -> None:

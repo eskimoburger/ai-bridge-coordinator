@@ -610,19 +610,22 @@ def test_results_text_covers_done_failed_and_rejected(tmp_path):
     text = coord.format_results(items, repo)
     assert text.startswith("AI-Bridge results (2 tasks)")
     assert "## fix-add: done" in text and "waiting for the user to review and run --accept" in text
-    assert "app.py (+1 -1)" in text and "```diff" in text
+    assert "app.py (+1 -1)" in text and "│+    return a + b" in text and "│-    return a - b" in text
+    assert "```" not in text
+    diff_lines = [l for l in text.splitlines() if l.startswith(("+", "-")) and not l.startswith("- ")]
+    assert diff_lines == []  # no raw +/- line a chat editor could turn into a bullet
     assert "## bad: rejected" in text and "safety rule" in text
     assert str(Path.home()) not in text
     coord.accept_task(cfg, "fix-add")
     after = coord.format_results(coord.finished_since(cfg, 0), repo)
-    assert "The user accepted it" in after and "```diff" not in after
+    assert "The user accepted it" in after and "│+" not in after
 
 
 def test_results_text_says_when_a_task_was_rejected(tmp_path):
     repo, cfg, run = _done_task(tmp_path)
     coord.reject_task(cfg, "fix-add")
     text = coord.format_results(coord.finished_since(cfg, 0), repo)
-    assert "REJECTED" in text and "none of it is in the project" in text and "```diff" not in text
+    assert "REJECTED" in text and "none of it is in the project" in text and "│+" not in text
     assert coord.finished_since(cfg, time.time() + 60) == []
 
 
@@ -702,7 +705,7 @@ def test_auto_accept_merges_passing_work_and_says_how_to_undo(tmp_path):
     msg = dict(coord.notify_messages(summary))["AI-Bridge: fix-add"]
     assert f"git revert -m 1 {sha}" in msg
     text = coord.format_results(coord.finished_since(cfg, 0), repo)
-    assert "AUTO-ACCEPTED" in text and f"git revert -m 1 {sha}" in text and "```diff" in text
+    assert "AUTO-ACCEPTED" in text and f"git revert -m 1 {sha}" in text and "│+" in text
 
 
 def test_auto_accept_never_merges_failing_work(tmp_path):
@@ -769,9 +772,91 @@ def test_results_skip_runs_from_another_project(tmp_path):
     assert coord.finished_since(other, 0) == []
 
 
+def test_results_skip_runs_that_recorded_no_project(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    saved = Path(run["outbox"]) / "result.json"
+    data = json.loads(saved.read_text(encoding="utf-8"))
+    del data["project"]  # a run from before the bridge stored the project
+    saved.write_text(json.dumps(data), encoding="utf-8")
+    assert coord.finished_since(cfg, 0) == []
+    assert coord.finished_since(dict(cfg, project_repo=""), 0) != []
+
+
+def test_task_refused_at_the_inbox_is_still_reported(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, "true", project_repo=str(repo), working_dir=str(tmp_path / "work"))
+    (_inbox(cfg) / "bad.md").write_text("run rm -rf / please", encoding="utf-8")
+    assert coord.scan_once(cfg)["rejected"]
+    assert [(i["name"], i["status"]) for i in coord.finished_since(cfg, 0)] == [("bad", "rejected")]
+    assert "Rule: rm_force." in coord.format_results(coord.finished_since(cfg, 0), repo)
+    (tmp_path / "other").mkdir()
+    assert coord.finished_since(dict(cfg, project_repo=str(tmp_path / "other")), 0) == []
+    (coord._dir(cfg, "done_dir", "done") / "bad.rejected.json").unlink()  # refused before the record existed
+    assert coord.finished_since(cfg, 0) == []
+
+
+def test_worker_error_still_records_its_project(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, "", project_repo=str(repo), working_dir=str(tmp_path / "work"))
+    (_inbox(cfg) / "task.md").write_text("# Do it", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "failed" and run["project"] == str(repo)
+
+
 def test_auto_accept_is_written_to_the_outbox_result(tmp_path):
     repo, cfg = _auto_cfg(tmp_path)
     (_inbox(cfg) / "fix-add.md").write_text("fix", encoding="utf-8")
     run = coord.scan_once(cfg)["runs"][0]
     saved = json.loads((Path(run["outbox"]) / "result.json").read_text(encoding="utf-8"))
     assert saved["auto_accept"]["merged"] == run["auto_accept"]["merged"]
+
+
+def test_setup_command_runs_once_in_the_checkout_before_the_worker(tmp_path):
+    repo = _git_repo(tmp_path)
+    worker = _script(tmp_path, "w.py", (
+        "import pathlib\n"
+        "assert pathlib.Path('deps.txt').read_text() == 'ok\\n', 'setup did not run first'\n"
+        "pathlib.Path('app.py').write_text('def add(a, b):\\n    return a + b\\n')\n"
+    ))
+    setup = _script(tmp_path, "s.py", (
+        "import pathlib\n"
+        f"pathlib.Path({str(tmp_path / 'count')!r}).open('a').write('x')\n"
+        "pathlib.Path('deps.txt').write_text('ok\\n')\n"
+    ))
+    (repo / ".gitignore").write_text("deps.txt\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "ignore deps"], cwd=repo, check=True)
+    cfg = _cfg(tmp_path, worker, project_repo=str(repo), working_dir=str(tmp_path / "work"),
+               setup_command=setup, verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "done", run
+    assert run["setup"]["returncode"] == 0
+    assert (tmp_path / "count").read_text() == "x"
+    assert "deps.txt" not in _git_out(repo, "show", "--stat", "bridge/fix-add")
+
+
+def test_failed_setup_command_stops_the_task_and_is_reported(tmp_path):
+    repo = _git_repo(tmp_path)
+    marker = tmp_path / "worker-ran"
+    worker = _script(tmp_path, "w.py", f"open({str(marker)!r}, 'w').write('1')\n")
+    setup = _script(tmp_path, "s.py", "import sys\nprint('npm ERR! missing lockfile')\nsys.exit(3)\n")
+    cfg = _cfg(tmp_path, worker, project_repo=str(repo), working_dir=str(tmp_path / "work"),
+               setup_command=setup)
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "error" and "exit code 3" in run["error"]
+    assert not marker.exists()
+    text = coord.format_results(coord.finished_since(cfg, 0), repo)
+    assert "setup_command failed with exit code 3" in text
+    assert "│npm ERR! missing lockfile" in text
+
+
+def test_destructive_setup_command_is_refused(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, "true", project_repo=str(repo), working_dir=str(tmp_path / "work"),
+               setup_command="rm -rf node_modules /")
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "rejected" and "setup_command" in run["error"]
+

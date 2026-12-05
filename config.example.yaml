@@ -53,6 +53,11 @@ branch_prefix: bridge/
 # งานที่ผ่าน verify ถูก commit ลง branch ให้ (ในเครื่อง ไม่ push) เพื่อให้ --accept / git merge ใช้ได้
 commit_on_done: true
 
+# เตรียม worktree ใหม่ก่อนตัวทำเริ่ม (รันครั้งเดียวต่องาน) เช่นลง dependency ของ frontend
+# ถ้าไม่ผ่าน งานจบเป็น error และส่งท้าย setup.log กลับไปในผลลัพธ์ ไฟล์ที่สร้างควรอยู่ใน .gitignore
+# setup_command: cd frontend && npm ci --no-audit --no-fund
+setup_minutes: 10
+
 # ด่านตรวจผลจริง 0 โทเค็น: รันใน worktree หลังตัวทำเสร็จ ต้อง exit 0 จึงนับว่า done
 # verify_command: python -m pytest -q
 verify_minutes: 10
