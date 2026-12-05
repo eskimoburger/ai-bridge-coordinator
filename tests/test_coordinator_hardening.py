@@ -359,3 +359,12 @@ def test_extra_inbox_accepts_several_folders(tmp_path):
 
     assert sorted(imported) == ["from-chrome.md", "from-drive.md"], imported
     assert not any(drive.iterdir()) and not any(downloads.iterdir())
+
+
+def test_bridge_json_is_not_rewritten_when_unchanged(tmp_path):
+    cfg = _cfg(tmp_path, "true")
+    coord.ensure_bridge_link(cfg)
+    manifest = tmp_path / "bridge" / "bridge.json"
+    os.utime(manifest, (1, 1))  # pretend it was written long ago
+    coord.ensure_bridge_link(cfg)
+    assert manifest.stat().st_mtime == 1, "unchanged bridge.json must not be rewritten (Drive re-uploads it)"

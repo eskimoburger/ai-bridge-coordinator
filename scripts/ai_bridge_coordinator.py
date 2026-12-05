@@ -185,9 +185,16 @@ def ensure_bridge_link(cfg: dict) -> list[str]:
                 (root / "vault_link.txt").write_text(str(vault_path), encoding="utf-8")
                 notes.append(f"wrote {root / 'vault_link.txt'} -> {vault_path}")
     manifest = {key: str(_dir(cfg, key, default)) for key, default in DEFAULT_DIRS}
-    (root / "bridge.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    target = root / "bridge.json"
+    # Only write when it changes: scan_once runs every poll, and each rewrite makes
+    # Google Drive re-upload the file (measured ~0.5 s of Drive CPU per write).
+    try:
+        unchanged = target.read_text(encoding="utf-8") == text
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        target.write_text(text, encoding="utf-8")
     return notes
 
 
@@ -671,7 +678,7 @@ def stale_lanes(cfg: dict) -> list[str]:
     )
 
 
-def scan_once(cfg: dict) -> dict:
+def scan_once(cfg: dict, quiet: bool = False) -> dict:
     """Dispatch until the inbox is empty and every lane is idle.
 
     New tasks that land while lanes are busy are picked up as soon as a lane
@@ -732,7 +739,8 @@ def scan_once(cfg: dict) -> dict:
         with open(_root(cfg) / "bridge.log.jsonl", "a", encoding="utf-8") as log:
             log.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **summary},
                                  ensure_ascii=False) + "\n")
-    print(json.dumps(summary, ensure_ascii=False))
+    if not quiet:
+        print(json.dumps(summary, ensure_ascii=False))
     if _STOPPING.is_set():
         raise KeyboardInterrupt
     return summary
@@ -837,7 +845,9 @@ def main() -> int:
             return 0
         interval = max(1, _int(cfg, "poll_seconds", 20))
         while True:
-            scan_once(cfg)
+            summary = scan_once(cfg, quiet=True)
+            if any(summary.get(k) for k in ("accepted", "rejected", "auth_required", "runs", "deferred", "stale")):
+                print(json.dumps(summary, ensure_ascii=False))
             time.sleep(interval)
     except KeyboardInterrupt:
         stop_all_workers()
