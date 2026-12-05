@@ -535,7 +535,11 @@ def run_task(task_name: str, run_id: str, work_dir: Path, cfg: dict) -> dict:
     _write_result(work_dir, result)
     done = _dir(cfg, "done_dir", "done")
     stem = Path(task_name).stem
-    _copy_to(work_dir / "task.md", done, f"{stem}.{result['status']}.md")
+    marker = _copy_to(work_dir / "task.md", done, f"{stem}.{result['status']}.md")
+    try:  # its mtime is the finish time: results pulls ask "finished since", not "written since"
+        os.utime(marker)
+    except OSError:
+        pass
     outbox = work_dir / "outbox"
     if outbox.is_dir() and _files_in(outbox):
         mirror = _unique(_dir(cfg, "outbox_dir", "outbox") / run_id)
@@ -1434,11 +1438,12 @@ def _unfinished_lanes(cfg: dict) -> list[dict]:
     work_root = _dir(cfg, "working_dir", "working")
     out = []
     for name in stale_lanes(cfg):
-        try:
-            started = (work_root / name / "task.md").stat().st_mtime
+        task = work_root / name / "task.md"
+        try:  # the claim renames task.md, which keeps its mtime but sets ctime to the start
+            started = task.stat().st_ctime
         except OSError:
             started = 0.0
-        out.append({"run_id": name, "started": started})
+        out.append({"run_id": name, "started": started, "files": task_files(task)})
     return out
 
 
@@ -1520,7 +1525,8 @@ def status_text(cfg: dict, running: list[dict] | None = None, now: float | None 
     inbox = _dir(cfg, "inbox_dir", "inbox")
     queued = []
     for name in _names(inbox):
-        block = _blocking_lane(task_files(inbox / f"{name}.md"), running or []) if _overlap_guard(cfg) else None
+        lanes_now = running if running is not None else lanes  # --status: the lanes on disk
+        block = _blocking_lane(task_files(inbox / f"{name}.md"), lanes_now) if _overlap_guard(cfg) else None
         queued.append(f"{name} (waits for {block[0]}, which also changes {', '.join(block[1])})" if block else name)
     out.append("- Queued in the inbox: " + (", ".join(queued) or "nothing"))
     waiting = _names(_dir(cfg, "approve_dir", "auth-queue"))

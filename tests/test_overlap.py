@@ -163,3 +163,32 @@ def test_with_auto_accept_the_waiting_task_builds_on_the_merged_one(tmp_path):
 
     assert [r["auto_accept"].get("merged") is not None for r in runs] == [True, True], runs
     assert (repo / "shared.txt").read_text() == "base\nfrom a-first\nfrom b-second\n"
+
+
+def test_status_command_reads_running_lanes_from_disk(tmp_path):
+    cfg = {"bridge_root": str(tmp_path / "bridge")}
+    coord.ensure_tree(cfg)
+    root = Path(cfg["bridge_root"])
+    lane = root / "working" / "a-first"
+    lane.mkdir(parents=True)
+    (_task(root / "inbox", "a-first", ["app.py"])).rename(lane / "task.md")  # as claim_task does
+    _task(root / "inbox", "b-second", ["app.py"])
+
+    text = coord.status_text(cfg)  # running=None: what --status prints
+
+    assert "- Queued in the inbox: b-second (waits for a-first, which also changes app.py)" in text
+
+
+def test_done_marker_has_the_finish_time_not_the_task_write_time(tmp_path):
+    import os
+
+    cmd, _ = _recorder(tmp_path)
+    cfg = _cfg(tmp_path, cmd)
+    task = _task(Path(cfg["bridge_root"]) / "inbox", "a-first", ["app.py"])
+    old = time.time() - 3600
+    os.utime(task, (old, old))  # written an hour ago, e.g. before the browser last pulled results
+    pulled = time.time() - 60
+
+    coord.scan_once(cfg, quiet=True)
+
+    assert [i["name"] for i in coord.finished_since(cfg, pulled)] == ["a-first"]
