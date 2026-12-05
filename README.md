@@ -380,8 +380,9 @@ Drive จึงไม่ต้องอัปโหลดทุก 20 วิน�
 1. ตั้ง `bridge_root` ให้อยู่ใน Drive **บัญชีเดียวกับที่ connector ของ AiPASS ใช้**
    (ถ้าคนละบัญชี AiPASS จะเห็นโฟลเดอร์ AI-Bridge อีกอันที่ไม่มีงานของคุณ)
 2. เปิดแอป Google Drive for Desktop ไว้ตลอด ถ้าแอปไม่ได้เปิด ไฟล์ไม่ขึ้นคลาวด์และ AiPASS
-   จะเห็นแต่ของเก่า สะพานเช็กให้ทุกรอบ ถ้าแอปปิดจะเตือนครั้งเดียวผ่าน `notify_channel`
-   และ `--status` จะขึ้น WARNING
+   จะเห็นแต่ของเก่า แอปนี้เคยหยุดเองหลายครั้ง สะพานจึงเช็กทุก 20 วินาที (ระหว่างที่งานรันด้วย)
+   ถ้าแอปหยุด สะพานเปิดให้เองแบบไม่เด้งขึ้นหน้าจอ (`drive_auto_open`) ถ้าเปิดไม่ขึ้นจะเตือนครั้งเดียว
+   ผ่าน `notify_channel` และลองใหม่ทุก 10 นาที `--status` จะขึ้น WARNING
 3. อัปโหลด Skill `aipass-planner` 1.7 ขึ้นไป Skill จะอ่าน `STATUS.md` ก่อนออกใบงานแรกของแชต
    และตอนที่ไม่มีผลที่วางไว้ในแชต
 
@@ -464,6 +465,7 @@ Drive จึงไม่ต้องอัปโหลดทุก 20 วิน�
 | `results_port` | พอร์ต (127.0.0.1) ที่ปุ่มดึงผลใน extension อ่าน `0` = ปิด | `8765` |
 | `status_file` | ชื่อไฟล์สถานะใน `bridge_root` ที่ AiPASS อ่านจาก Drive (`off` = ปิด) | `STATUS.md` |
 | `status_hours` | ผลล่าสุดใน `STATUS.md` ย้อนหลังกี่ชั่วโมง | `24` |
+| `drive_auto_open` | เปิดแอป Google Drive ให้เองเมื่อมันหยุด (เฉพาะ `bridge_root` ใน Google Drive บน macOS) | `true` |
 | `notify_webhook` | URL สำหรับ `webhook` เช่น `https://ntfy.sh/<topic>` (ส่งเข้ามือถือผ่านแอป ntfy) | - |
 | `vault_path` | (ไม่บังคับ) คลังโน้ตที่จะเชื่อมลิงก์ `AI-Bridge/vault` | `./simple-brain-vault` |
 

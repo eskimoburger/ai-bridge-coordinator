@@ -104,6 +104,8 @@ results_first_hours: 6
 status_file: STATUS.md
 # ผลล่าสุดใน STATUS.md ย้อนหลังกี่ชั่วโมง
 status_hours: 24
+# ถ้า bridge_root อยู่ใน Google Drive บน macOS แล้วแอป Google Drive หยุด ให้สะพานเปิดให้เอง (false = แค่เตือน)
+drive_auto_open: true
 
 # !!! โหมดอันตราย (เหมือน --dangerously-skip-permissions ของ Claude) ค่าเริ่มต้นปิด !!!
 # งานที่เทสต์ผ่าน (done) ถูก merge เข้า auto_accept_branch ให้เลยโดยไม่มีคนตรวจ

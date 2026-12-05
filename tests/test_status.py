@@ -201,3 +201,59 @@ def test_drive_sync_problem_only_for_google_drive_folders(tmp_path, monkeypatch)
     drive = tmp_path / "Library" / "CloudStorage" / "GoogleDrive-x" / "My Drive" / "AI-Bridge"
     assert "Google Drive app is not running" in coord.drive_sync_problem({"bridge_root": str(drive)})
     assert calls == [["pgrep", "-x", "Google Drive"]]
+
+
+def _fake_drive(monkeypatch, running_after_open: bool):
+    """Drive app is down; ``open`` brings it back only when running_after_open."""
+    state = {"up": False, "opens": [], "sent": []}
+    monkeypatch.setattr(coord, "drive_sync_problem",
+                        lambda cfg: None if state["up"] else "the Google Drive app is not running")
+
+    def fake_run(args, **kwargs):
+        state["opens"].append(args)
+        state["up"] = running_after_open
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(coord.subprocess, "run", fake_run)
+    monkeypatch.setattr(coord.time, "sleep", lambda s: None)
+    monkeypatch.setattr(coord, "DRIVE_START_SECONDS", 0.05)
+    monkeypatch.setattr(coord, "_send_all", lambda cfg, ch, title, msg: state["sent"].append(msg) or 1)
+    return state
+
+
+def test_watch_drive_reopens_a_stopped_app_quietly(monkeypatch, capsys):
+    fake = _fake_drive(monkeypatch, running_after_open=True)
+    drive: dict = {}
+    coord.watch_drive({}, drive, now=1000)
+    assert fake["opens"] == [["open", "-g", "-a", "Google Drive"]]
+    assert fake["sent"] == [] and drive.get("problem") is None
+    assert "reopened it" in capsys.readouterr().err
+
+    fake["up"] = False  # stops again later: it is reopened again, no cooldown after a success
+    coord.watch_drive({}, drive, now=1030)
+    assert len(fake["opens"]) == 2 and fake["sent"] == []
+
+
+def test_watch_drive_tells_the_user_once_when_it_cannot_reopen(monkeypatch):
+    fake = _fake_drive(monkeypatch, running_after_open=False)
+    drive: dict = {}
+    coord.watch_drive({}, drive, now=1000)
+    assert len(fake["opens"]) == 1
+    assert len(fake["sent"]) == 1 and "ลองเปิดให้แล้วแต่ไม่ขึ้น" in fake["sent"][0]
+
+    coord.watch_drive({}, drive, now=1010)  # throttled: not even checked
+    coord.watch_drive({}, drive, now=1100)  # checked, but too soon to try again, and no repeat notice
+    assert len(fake["opens"]) == 1 and len(fake["sent"]) == 1
+    coord.watch_drive({}, drive, now=1000 + coord.DRIVE_REOPEN_SECONDS)
+    assert len(fake["opens"]) == 2 and len(fake["sent"]) == 1
+
+    fake["up"] = True  # the user opened it
+    coord.watch_drive({}, drive, now=5000)
+    assert drive["problem"] is None
+
+
+def test_watch_drive_can_leave_the_app_alone(monkeypatch):
+    fake = _fake_drive(monkeypatch, running_after_open=True)
+    coord.watch_drive({"drive_auto_open": "false"}, {}, now=1000)
+    assert fake["opens"] == []
+    assert len(fake["sent"]) == 1 and "ลองเปิด" not in fake["sent"][0]

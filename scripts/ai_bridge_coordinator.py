@@ -980,12 +980,13 @@ def auto_accept(cfg: dict, run: dict) -> None:
     run["auto_accept"] = {"merged": sha}
 
 
-def scan_once(cfg: dict, quiet: bool = False) -> dict:
+def scan_once(cfg: dict, quiet: bool = False, tick=None) -> dict:
     """Dispatch until the inbox is empty and every lane is idle.
 
     New tasks that land while lanes are busy are picked up as soon as a lane
     frees. After ``max_wall_minutes`` no new task is started; unstarted tasks
-    stay in the inbox for the next run.
+    stay in the inbox for the next run. ``tick`` (optional) is called on every pass of the
+    dispatch loop, about every 5 seconds while lanes run.
     """
     ensure_tree(cfg)
     ensure_bridge_link(cfg)
@@ -1024,6 +1025,8 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                 write_status(cfg, list(running.values()))
                 if not running:
                     break
+                if tick is not None:
+                    tick()
                 finished, _ = wait(list(running), timeout=5, return_when=FIRST_COMPLETED)
                 for future in finished:
                     running.pop(future)
@@ -1612,6 +1615,54 @@ def drive_sync_problem(cfg: dict) -> str | None:
     if found.returncode == 0:
         return None
     return "the Google Drive app is not running, so the planner cannot see new results (open Google Drive)"
+
+
+
+DRIVE_CHECK_SECONDS = 20     # how often the loop looks for the Google Drive app
+DRIVE_REOPEN_SECONDS = 600   # after a failed reopen, wait this long before trying again
+DRIVE_START_SECONDS = 30     # how long a reopened app gets to show up
+
+
+def _drive_auto_open(cfg: dict) -> bool:
+    return str(cfg.get("drive_auto_open", True)).strip().lower() not in ("false", "0", "no", "off")
+
+
+def watch_drive(cfg: dict, state: dict, now: float | None = None) -> None:
+    """Look for the Google Drive app (throttled), reopen it when it stopped, and tell the user.
+
+    ``state`` persists between calls. The app has stopped by itself several times in practice;
+    while it is down the planner sees stale files and new tasks never arrive, and a warning in
+    STATUS.md cannot reach the planner either, so reopening it is the only fix that works unattended.
+    Prints and notifies once per change. Never raises.
+    """
+    now = time.monotonic() if now is None else now
+    if now - state.get("checked", float("-inf")) < DRIVE_CHECK_SECONDS:
+        return
+    state["checked"] = now
+    problem = drive_sync_problem(cfg)
+    try:
+        if problem and _drive_auto_open(cfg) and now - state.get("tried", float("-inf")) >= DRIVE_REOPEN_SECONDS:
+            state["tried"] = now
+            subprocess.run(["open", "-g", "-a", "Google Drive"], capture_output=True, timeout=15)
+            deadline = time.monotonic() + DRIVE_START_SECONDS
+            while problem and time.monotonic() < deadline:
+                time.sleep(2)
+                problem = drive_sync_problem(cfg)
+            if not problem:
+                state["tried"] = float("-inf")
+                print("the Google Drive app had stopped; reopened it", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if problem == state.get("problem"):
+        return
+    if problem:
+        print(f"warning: {problem}", file=sys.stderr)
+        tried = " สะพานลองเปิดให้แล้วแต่ไม่ขึ้น" if _drive_auto_open(cfg) else ""
+        _send_all(cfg, _channels(cfg), "AI-Bridge: Google Drive",
+                  f"แอป Google Drive ไม่ได้เปิดอยู่{tried} AiPASS จะไม่เห็นผลใหม่ เปิดแอป Google Drive เอง")
+    elif state.get("problem"):
+        print("Google Drive app is running again", file=sys.stderr)
+    state["problem"] = problem
 
 
 # --------------------------------------------------------------------------- review
@@ -2319,18 +2370,10 @@ def main() -> int:
                 print(f"         ...but it is paused: {problem}", file=sys.stderr)
             print("!" * 70, file=sys.stderr)
         interval = max(1, _int(cfg, "poll_seconds", 20))
-        drive_problem = None
+        drive: dict = {}
         while True:
-            problem = drive_sync_problem(cfg)
-            if problem != drive_problem:  # tell the user once per change, not every poll
-                if problem:
-                    print(f"warning: {problem}", file=sys.stderr)
-                    _send_all(cfg, _channels(cfg), "AI-Bridge: Google Drive", "แอป Google Drive ไม่ได้เปิดอยู่ "
-                              "AiPASS จะไม่เห็นผลใหม่ เปิดแอป Google Drive ก่อน")
-                elif drive_problem:
-                    print("Google Drive app is running again", file=sys.stderr)
-                drive_problem = problem
-            summary = scan_once(cfg, quiet=True)
+            watch_drive(cfg, drive)
+            summary = scan_once(cfg, quiet=True, tick=lambda: watch_drive(cfg, drive))
             if any(summary.get(k) for k in ("accepted", "rejected", "auth_required", "runs", "deferred", "stale")):
                 print(json.dumps(summary, ensure_ascii=False))
             time.sleep(interval)
