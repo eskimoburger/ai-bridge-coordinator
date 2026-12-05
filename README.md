@@ -273,6 +273,24 @@ model: opencode/deepseek-v4.1-flash-free
 ทดสอบจริง (OpenCode 2.4.5 + `deepseek-v4.1-flash-free`): ใบงานภาษาไทย "แก้บั๊ก add ให้เทสต์ผ่าน"
 จบใน 12 วินาที ได้ patch ที่ถูกต้อง pytest ผ่าน และ branch `main` ไม่ถูกแตะ
 
+### ใช้ Antigravity CLI (`agy`) เป็นตัวทำแทน OpenCode
+
+```yaml
+worker_command: /full/path/to/ai-bridge-coordinator/scripts/agy_worker.sh {task_file} {model}
+model: gemini-4-hydrogen-high   # ดูรายชื่อด้วย `agy models`
+```
+
+- `scripts/agy_worker.sh` ส่งเนื้อใบงานให้ `agy -p` (โหมด headless) ในโฟลเดอร์ worktree ของงาน
+  ใช้ `--mode auto` และ `--print-timeout 20m` ปรับได้ด้วย env `AGY_MODE` / `AGY_TIMEOUT`
+  ถ้าหา `agy` ไม่เจอ ให้ตั้ง env `AGY` เป็นพาธเต็ม
+- **เงื่อนไขการใช้ (Antigravity Terms ข้อ 6):** อนุญาตให้รัน `agy` ตัวจริงที่ไม่ได้ดัดแปลงแบบ headless
+  และให้โปรแกรมอื่นเรียกเป็น tool/subagent ได้ ห้ามเอา OAuth token ของ Antigravity ไปใช้ในโปรแกรมอื่น
+  ห้ามใช้มันเป็น proxy ของโมเดล และห้ามแชร์สิทธิ์ให้หลายคน ทำผิดแล้วโดนระงับเฉพาะ Antigravity
+  ใช้โควตาบัญชีของคุณเอง (`agy usage` ดูที่เหลือ)
+- เทียบกับ OpenCode ในงานเดียวกัน (ทดสอบ 2026-12-06, `slugify` ที่มีเงื่อนไขขอบ): ทั้งคู่ผ่าน verify รอบแรก
+  แต่โค้ดของ OpenCode + DeepSeek V4.1 Flash ผิด 185 จาก 3,000 กรณีสุ่ม (เทสต์ที่มันเขียนเองไม่ครอบ)
+  ส่วน `gemini-4-hydrogen-high` ไม่ผิดเลย ใช้ 45 วินาที กินโควตา 5 ชั่วโมงราว 1%
+
 ## รับใบงานจาก Google Drive
 
 ไม่ต้องเขียนโค้ด OAuth: ติดตั้ง Google Drive for Desktop แล้วตั้ง

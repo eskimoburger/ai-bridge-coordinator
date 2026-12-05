@@ -80,6 +80,10 @@ worker_command: "python worker.py --task {task_file} --out {outbox_dir}"
 # worker_command: /opt/homebrew/bin/opencode run --model {model} --auto --archived --title {task_id} -f {task_file} "Complete the task in the attached file. Edit files only inside the current directory. Do not commit, push, or delete branches."
 # model: opencode/deepseek-v4.1-flash-free
 
+# ตัวอย่าง Antigravity CLI (agy) แบบ headless: ใช้โควตาบัญชี Google ของคุณเอง ดูรายชื่อโมเดลด้วย `agy models`
+# worker_command: /full/path/to/ai-bridge-coordinator/scripts/agy_worker.sh {task_file} {model}
+# model: gemini-4-hydrogen-high
+
 # โมเดลที่ใช้เป็นตัวทำ (ส่งผ่าน {model})
 model: example-free-model
 

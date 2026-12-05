@@ -925,3 +925,27 @@ def test_guard_can_be_turned_off(tmp_path):
     run = coord.scan_once(cfg)["runs"][0]
     assert "test_guard" not in run
     assert run["auto_accept"].get("merged")
+
+
+# --------------------------------------------------------------------------- agy worker script
+
+def test_agy_worker_passes_the_task_and_model_to_agy(tmp_path):
+    fake = tmp_path / "agy"
+    fake.write_text("#!/bin/sh\nfor a in \"$@\"; do printf '<%s>\\n' \"$a\"; done\n", encoding="utf-8")
+    fake.chmod(0o755)
+    task = tmp_path / "task.md"
+    task.write_text("# Fix add\n\n## Goal\nfix it\n", encoding="utf-8")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "agy_worker.sh"
+    env = dict(os.environ, AGY=str(fake))
+
+    out = subprocess.run([str(script), str(task), "gemini-4-hydrogen-high"], capture_output=True,
+                         text=True, env=env, check=True).stdout
+    assert "<-p>" in out and "## Goal\nfix it" in out and "Do not commit, push" in out
+    assert "<--model>\n<gemini-4-hydrogen-high>" in out and "<--mode>\n<auto>" in out
+
+    no_model = subprocess.run([str(script), str(task)], capture_output=True, text=True, env=env, check=True).stdout
+    assert "--model" not in no_model
+
+    missing = subprocess.run([str(script), str(task)], capture_output=True, text=True,
+                             env=dict(os.environ, AGY=str(tmp_path / "nope")))
+    assert missing.returncode == 127 and "agy not found" in missing.stderr
