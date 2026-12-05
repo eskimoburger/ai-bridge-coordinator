@@ -187,6 +187,7 @@ python scripts/ai_bridge_coordinator.py --once
 | `python scripts/ai_bridge_coordinator.py --selftest` | ทดสอบตัวเองแบบไม่แตะข้อมูลจริง |
 | `python scripts/ai_bridge_coordinator.py --once` | วนสแกนหนึ่งรอบแล้วจบ |
 | `python scripts/ai_bridge_coordinator.py --loop` | วนสแกนต่อเนื่องตาม `poll_seconds` |
+| `python scripts/ai_bridge_coordinator.py --status` | ดูภาพรวม: งานที่รอคิว กำลังรัน รอคนทำ รอตรวจ ผลล่าสุด และโฟลเดอร์ของแต่ละอย่างในเครื่อง |
 | `python scripts/ai_bridge_coordinator.py --pending` | ดู branch `bridge/*` ที่รอตรวจ |
 | `python scripts/ai_bridge_coordinator.py --accept <งาน>` | merge งานเข้าโปรเจกต์ แล้วลบ worktree + branch |
 | `python scripts/ai_bridge_coordinator.py --reject <งาน>` | ทิ้งงาน ลบ worktree + branch |
@@ -276,6 +277,7 @@ extra_inbox_prefix: bridge-
 ## ส่งใบงานจาก AiPASS / Gemini Enterprise ด้วย Chrome extension
 
 AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟล์ไป Drive ไม่ได้
+(แต่อ่าน Drive ผ่าน Google Drive connector ได้ ดู [`STATUS.md`](#ให้-aipass-อ่านสถานะเองจาก-google-drive-statusmd))
 โฟลเดอร์ `extension/` เป็น Chrome extension ที่เพิ่มปุ่ม **ส่งเข้า AI-Bridge** ใต้บล็อกใบงาน
 กดแล้วไฟล์ถูกบันทึกเป็น `~/Downloads/ai-bridge/bridge-<ชื่องาน>.md` แล้วสะพานหยิบไปทำ
 
@@ -319,6 +321,37 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
   - ดูข้อความเดียวกันในเทอร์มินัลได้ด้วย `python3 scripts/ai_bridge_coordinator.py --results`
   - extension เช็กผลใหม่เองทุก 20 วินาทีเมื่อเปิดแท็บอยู่ ถ้ามีจะขึ้น "มีผลใหม่ N งาน" บนปุ่ม
     ถ้าตั้ง `results_auto_paste: true` จะวางลงช่องแชตให้เองเมื่อช่องว่าง (ไม่ทับที่คุณพิมพ์ ไม่กดส่ง)
+
+### ให้ AiPASS อ่านสถานะเองจาก Google Drive (`STATUS.md`)
+
+สะพานเขียนไฟล์ `AI-Bridge/STATUS.md` ไว้ใน `bridge_root` ให้ใหม่ทุกครั้งที่มีอะไรเปลี่ยน
+(งานเข้าคิว เริ่มรัน จบ ถูก merge หรือ `--accept` / `--reject`) ถ้าไม่มีอะไรเปลี่ยนจะไม่เขียนซ้ำ
+Drive จึงไม่ต้องอัปโหลดทุก 20 วินาที ในไฟล์มี:
+
+- ชื่อโปรเจกต์, `setup_command`, `verify_command`, จำนวนรอบที่ลองซ้ำ และโหมด auto-accept
+  AiPASS จึงรู้ว่าสะพานตรวจงานด้วยคำสั่งอะไร ไม่ต้องเดาคำสั่งเทสต์เอง
+- งานที่กำลังรัน รอคิว รอคนทำ และรอตรวจ
+- ผลล่าสุด (`status_hours` ชั่วโมงล่าสุด สูงสุด 8 งาน เฉพาะ `project_repo` ปัจจุบัน)
+  พร้อมไฟล์ที่แก้ และโฟลเดอร์ `outbox/<งาน>/` ของแต่ละงาน
+
+ข้อความถูกปิดค่าที่ดูเหมือนความลับ, ย่อ path ในเครื่องเป็น `~` และอ้างโฟลเดอร์แบบ `My Drive/AI-Bridge/...`
+(ไม่ใส่ path ในเครื่องที่มีอีเมลบัญชี Drive)
+
+ใช้คู่กับ Google Drive connector ของ AiPASS:
+
+1. ตั้ง `bridge_root` ให้อยู่ใน Drive **บัญชีเดียวกับที่ connector ของ AiPASS ใช้**
+   (ถ้าคนละบัญชี AiPASS จะเห็นโฟลเดอร์ AI-Bridge อีกอันที่ไม่มีงานของคุณ)
+2. เปิดแอป Google Drive for Desktop ไว้ตลอด ถ้าแอปไม่ได้เปิด ไฟล์ไม่ขึ้นคลาวด์และ AiPASS
+   จะเห็นแต่ของเก่า สะพานเช็กให้ทุกรอบ ถ้าแอปปิดจะเตือนครั้งเดียวผ่าน `notify_channel`
+   และ `--status` จะขึ้น WARNING
+3. อัปโหลด Skill `aipass-planner` 1.7 ขึ้นไป Skill จะอ่าน `STATUS.md` ก่อนออกใบงานแรกของแชต
+   และตอนที่ไม่มีผลที่วางไว้ในแชต
+
+ทดสอบจริงแล้ว: AiPASS อ่าน `STATUS.md`, `result.json` และ `verify.log` จาก Drive ได้ถูกต้อง
+แต่ละครั้งใช้เวลาประมาณ 1 ถึง 2.5 นาที ปุ่มดึงผลจึงยังเป็นทางที่เร็วกว่า ส่วนการให้ AiPASS
+เขียนใบงานลง Drive เองยังไม่ได้ทดสอบ
+
+ปิดได้ด้วย `status_file: off`
 
 ### โหมดอันตราย: `dangerously_auto_accept`
 
@@ -384,6 +417,8 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
 | `dangerously_auto_accept` | **อันตราย** merge งานที่เทสต์ผ่านให้เลยโดยไม่มีคนตรวจ | `false` |
 | `auto_accept_branch` | branch เดียวที่ auto-accept ยอม merge เข้า | `main` |
 | `results_port` | พอร์ต (127.0.0.1) ที่ปุ่มดึงผลใน extension อ่าน `0` = ปิด | `8765` |
+| `status_file` | ชื่อไฟล์สถานะใน `bridge_root` ที่ AiPASS อ่านจาก Drive (`off` = ปิด) | `STATUS.md` |
+| `status_hours` | ผลล่าสุดใน `STATUS.md` ย้อนหลังกี่ชั่วโมง | `24` |
 | `notify_webhook` | URL สำหรับ `webhook` เช่น `https://ntfy.sh/<topic>` (ส่งเข้ามือถือผ่านแอป ntfy) | - |
 | `vault_path` | (ไม่บังคับ) คลังโน้ตที่จะเชื่อมลิงก์ `AI-Bridge/vault` | `./simple-brain-vault` |
 

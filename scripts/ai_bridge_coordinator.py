@@ -869,13 +869,17 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                 accepting = deadline is None or time.monotonic() < deadline
                 free = lanes - len(running)
                 if accepting and free > 0:
+                    started = False
                     for task in intake(cfg, rejected, auth_required)[:free]:
                         try:
                             run_id, work_dir = claim_task(task, work_root)
                         except OSError:  # vanished between intake and claim
                             continue
                         future = pool.submit(run_task, task.name, run_id, work_dir, cfg)
-                        running[future] = task.name
+                        running[future] = {"task": task.name, "run_id": run_id, "started": time.time()}
+                        started = True
+                    if started:
+                        write_status(cfg, list(running.values()))
                 if not running:
                     break
                 finished, _ = wait(list(running), timeout=5, return_when=FIRST_COMPLETED)
@@ -885,6 +889,8 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                     auto_accept(cfg, run)
                     _rewrite_outbox_result(run)
                     runs.append(run)
+                if finished:
+                    write_status(cfg, list(running.values()))
         except KeyboardInterrupt:
             killed = stop_all_workers()
             print(f"[coordinator] stopping: killed {killed} running lane(s)", file=sys.stderr)
@@ -909,6 +915,8 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                                  ensure_ascii=False) + "\n")
     if not quiet:
         print(json.dumps(summary, ensure_ascii=False))
+    # once per scan too, so queue changes and a CLI --accept / --reject show up within a poll
+    write_status(cfg, [])
     notify(cfg, summary)
     if _STOPPING.is_set():
         raise KeyboardInterrupt
@@ -972,22 +980,31 @@ def _send_webhook(url: str, title: str, message: str) -> None:
 
 def notify(cfg: dict, summary: dict) -> int:
     """Send scan results to each channel in ``notify_channel`` (mac, webhook). Never raises."""
-    channels = {c.strip().lower() for c in str(cfg.get("notify_channel", "none") or "none").split(",")}
-    channels.discard("none")
-    channels.discard("")
+    channels = _channels(cfg)
     sent = 0
     for title, message in notify_messages(summary) if channels else []:
-        for channel in channels:
-            try:
-                if channel == "mac" and sys.platform == "darwin":
-                    _send_mac(title, message)
-                elif channel == "webhook" and cfg.get("notify_webhook"):
-                    _send_webhook(str(cfg["notify_webhook"]), title, message)
-                else:
-                    continue
-                sent += 1
-            except Exception as exc:  # a notification must never stop the bridge
-                print(f"[notify] {channel} failed: {exc}", file=sys.stderr)
+        sent += _send_all(cfg, channels, title, message)
+    return sent
+
+
+def _channels(cfg: dict) -> set:
+    channels = {c.strip().lower() for c in str(cfg.get("notify_channel", "none") or "none").split(",")}
+    return channels - {"none", ""}
+
+
+def _send_all(cfg: dict, channels: set, title: str, message: str) -> int:
+    sent = 0
+    for channel in channels:
+        try:
+            if channel == "mac" and sys.platform == "darwin":
+                _send_mac(title, message)
+            elif channel == "webhook" and cfg.get("notify_webhook"):
+                _send_webhook(str(cfg["notify_webhook"]), title, message)
+            else:
+                continue
+            sent += 1
+        except Exception as exc:  # a notification must never stop the bridge
+            print(f"[notify] {channel} failed: {exc}", file=sys.stderr)
     return sent
 
 
@@ -1231,6 +1248,214 @@ def start_results_server(cfg: dict):
     return server
 
 
+# --------------------------------------------------------------------------- status file for the planner
+
+STATUS_UPDATED = "Updated: "
+_STATUS_WORDS = (
+    "done = the verify command passed; verify-failed = it still failed after the retries; "
+    "no-evidence = the worker changed nothing; timeout = the worker ran too long; "
+    "failed / error = the worker or the bridge crashed; rejected = the task file broke a safety rule; "
+    "interrupted = the bridge was stopped mid-run."
+)
+
+
+def _status_path(cfg: dict) -> Path | None:
+    """Where the status file goes, or None when ``status_file`` is off."""
+    name = str(cfg.get("status_file", "STATUS.md")).strip()
+    if not name or name.lower() in ("off", "false", "none", "0", "no"):
+        return None
+    return _root(cfg) / name
+
+
+def _root_label(cfg: dict) -> str:
+    """``bridge_root`` as the planner sees it in Google Drive; never the local path."""
+    root = _root(cfg).as_posix()
+    marker = "/My Drive/"
+    return "My Drive/" + root.split(marker, 1)[1] if marker in root else _root(cfg).name
+
+
+def _clock(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def _names(folder: Path) -> list[str]:
+    if not folder.is_dir():
+        return []
+    return sorted(p.stem for p in folder.glob("*.md")
+                  if not p.name.startswith((".", "~")) and ".sync-conflict" not in p.name)
+
+
+def _unfinished_lanes(cfg: dict) -> list[dict]:
+    """Lanes without ``result.json``: running now, or left by a crash."""
+    work_root = _dir(cfg, "working_dir", "working")
+    out = []
+    for name in stale_lanes(cfg):
+        try:
+            started = (work_root / name / "task.md").stat().st_mtime
+        except OSError:
+            started = 0.0
+        out.append({"run_id": name, "started": started})
+    return out
+
+
+def _awaiting_review(cfg: dict, repo: Path) -> list[str]:
+    """Finished bridge branches still in the project, as ``branch (status)``.
+
+    Unlike ``pending_tasks`` this skips lanes that are still running (no ``result.json``
+    yet) and never runs git inside a lane's worktree, so it cannot race the lane's own git.
+    """
+    prefix = str(cfg.get("branch_prefix", "bridge/") or "bridge/")
+    trees = _worktrees(repo)
+    rows = []
+    for branch in _git(["for-each-ref", "--format=%(refname:short)", f"refs/heads/{prefix}"], repo).stdout.split():
+        tree = trees.get(branch)
+        if tree is not None and tree.is_dir() and not (tree.parent / "result.json").exists():
+            continue
+        rows.append(f"{branch} ({_lane_status(tree) or '?'})")
+    return rows
+
+
+def status_text(cfg: dict, running: list[dict] | None = None, now: float | None = None) -> str:
+    """Markdown summary of the bridge for a planner that can read Google Drive.
+
+    ``running`` lists the lanes the dispatcher knows are running. ``None`` means the caller
+    cannot know (the ``--status`` CLI), so unfinished lanes are labelled "running or crashed".
+    """
+    now = time.time() if now is None else now
+    repo = _project_repo(cfg)
+    label = _root_label(cfg)
+    verify = str(cfg.get("verify_command", "") or "").strip()
+    setup = str(cfg.get("setup_command", "") or "").strip()
+    out = [
+        "# AI-Bridge status",
+        "",
+        f"{STATUS_UPDATED}{_clock(now)} {time.strftime('%z', time.localtime(now))}",
+        "",
+        "The bridge on the user's computer rewrites this file whenever something changes. "
+        "If a task the user just sent is not listed anywhere below, the bridge or the Google Drive "
+        "app on that computer may not be running.",
+        "",
+        "## Project",
+    ]
+    if repo is not None:
+        branch = _git(["branch", "--show-current"], repo).stdout.strip() or "(detached)"
+        out.append(f"- Project: {repo.name} (current branch: {branch})")
+    else:
+        out.append("- Project: none (tasks run in an empty folder, not in a git repository)")
+    out.append(f"- Setup command (runs once in each fresh checkout): `{setup}`" if setup
+               else "- Setup command: none")
+    if verify:
+        out.append(f"- Verify command (a task passes only when this exits 0): `{verify}`")
+        out.append(f"- Retries after a failed verify: {max(0, _int(cfg, 'max_retries', 0))} "
+                   "(the failing test output goes back to the worker)")
+    else:
+        out.append("- Verify command: none (a task passes when the worker changes something)")
+    problem = auto_accept_problem(cfg)
+    if problem == "off":
+        out.append("- Auto-accept: off. A passing task waits on branch bridge/<name> until the user "
+                   "runs --accept or --reject.")
+    elif problem:
+        out.append(f"- Auto-accept: on but paused ({problem}). Passing tasks wait for --accept.")
+    else:
+        out.append(f"- Auto-accept: ON. A passing task is merged into "
+                   f"{cfg.get('auto_accept_branch', 'main')} with no human review (never pushed).")
+
+    out += ["", "## Now"]
+    lanes = _unfinished_lanes(cfg)
+    if running is not None:
+        live = {r["run_id"]: r for r in running}
+        run_rows = [f"{r['run_id']} (started {_clock(r['started'])})" for r in running]
+        crashed = [lane["run_id"] for lane in lanes if lane["run_id"] not in live]
+        out.append("- Running: " + (", ".join(run_rows) or "nothing"))
+        if crashed:
+            out.append("- Left unfinished by an earlier crash (not retried): " + ", ".join(crashed))
+    else:
+        rows = [f"{lane['run_id']} (started {_clock(lane['started'])})" for lane in lanes]
+        out.append("- Running, or left by a crash: " + (", ".join(rows) or "nothing"))
+    out.append("- Queued in the inbox: " + (", ".join(_names(_dir(cfg, "inbox_dir", "inbox"))) or "nothing"))
+    waiting = _names(_dir(cfg, "approve_dir", "auth-queue"))
+    out.append("- Waiting for a person to do by hand (auth-queue): " + (", ".join(waiting) or "nothing"))
+    if repo is not None:
+        out.append("- Waiting for the user's review (--accept / --reject): "
+                   + (", ".join(_awaiting_review(cfg, repo)) or "nothing"))
+
+    hours = _int(cfg, "status_hours", 24)
+    items = finished_since(cfg, now - hours * 3600)
+    out += ["", f"## Recent results (last {hours} hours, newest first, at most {RESULTS_MAX_TASKS})"]
+    if not items:
+        out.append("- none")
+    for item in items:
+        result, folder = item["result"], item["outbox"]
+        line = f"- {item['name']}: {item['status']}"
+        review = item.get("review")
+        if review:
+            line += f", {review}"
+        line += f"; finished {_clock(item['finished'])}"
+        if result.get("attempts"):
+            line += f"; attempts {result['attempts']}"
+        if item["status"] in ("error", "failed") and result.get("error"):
+            line += f"; detail: {result['error']}"
+        if item.get("reasons"):
+            line += "; rule: " + ", ".join(item["reasons"])
+        out.append(line)
+        if folder is not None:
+            patch = folder / "changes.patch"
+            if patch.is_file():
+                stats = _diffstat(patch.read_text(encoding="utf-8", errors="replace"))
+                if stats:
+                    out.append("  - Changed files: " + ", ".join(stats))
+            files = [f for f in ("changes.patch", "verify.log", "setup.log", "result.json")
+                     if (folder / f).is_file()]
+            out.append(f"  - Details: {label}/outbox/{folder.name}/ ({', '.join(files)})")
+    out += ["", "## Status words", "", _STATUS_WORDS, ""]
+    text = "\n".join(out).replace(str(Path.home()), "~")
+    return redact_secrets(text)
+
+
+def _without_updated(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.startswith(STATUS_UPDATED))
+
+
+def write_status(cfg: dict, running: list[dict] | None = None) -> bool:
+    """Rewrite the status file when its content changed. Best effort: never raises.
+
+    The ``Updated:`` line is left out of the comparison, so an idle bridge does not make
+    Google Drive re-upload the file every poll.
+    """
+    path = _status_path(cfg)
+    if path is None:
+        return False
+    try:
+        text = status_text(cfg, running)
+        try:
+            if _without_updated(path.read_text(encoding="utf-8")) == _without_updated(text):
+                return False
+        except OSError:
+            pass
+        path.write_text(text, encoding="utf-8")
+        return True
+    except Exception as exc:  # the status file must never stop the bridge
+        print(f"warning: could not write {path.name}: {exc}", file=sys.stderr)
+        return False
+
+
+def drive_sync_problem(cfg: dict) -> str | None:
+    """Why files in ``bridge_root`` are not reaching Google Drive, or None.
+
+    Only checks the one case seen in practice: ``bridge_root`` is inside a Google Drive for
+    Desktop folder on macOS and the Google Drive app is not running.
+    """
+    if sys.platform != "darwin" or "/Library/CloudStorage/GoogleDrive-" not in _root(cfg).as_posix():
+        return None
+    try:
+        found = subprocess.run(["pgrep", "-x", "Google Drive"], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if found.returncode == 0:
+        return None
+    return "the Google Drive app is not running, so the planner cannot see new results (open Google Drive)"
+
+
 # --------------------------------------------------------------------------- review
 
 def _worktrees(repo: Path) -> dict[str, Path]:
@@ -1433,6 +1658,7 @@ def main() -> int:
     group.add_argument("--accept", metavar="TASK", help="merge bridge/TASK into the project, then remove it")
     group.add_argument("--reject", metavar="TASK", help="delete bridge/TASK and its worktree")
     group.add_argument("--results", action="store_true", help="print recent results as text for the planner chat")
+    group.add_argument("--status", action="store_true", help="show queued, running and recent tasks, and where their files are")
     parser.add_argument("--force", action="store_true", help="with --accept: merge even if the task did not finish 'done'")
     parser.add_argument("--hours", type=float, default=24, help="with --results: how far back to look")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
@@ -1452,6 +1678,17 @@ def main() -> int:
                               _int(cfg, "results_diff_chars", RESULTS_PATCH_CHARS))
         print(text or f"no results in the last {args.hours:g} hours")
         return 0
+    if args.status:
+        print(status_text(cfg).rstrip())
+        print("\n## On this computer")
+        problem = drive_sync_problem(cfg)
+        if problem:
+            print(f"- WARNING: {problem}")
+        status_file = _status_path(cfg)
+        print(f"- Status file for the planner: {status_file if status_file else 'off (status_file)'}")
+        for key, default in DEFAULT_DIRS:
+            print(f"- {default}: {_dir(cfg, key, default)}")
+        return 0
     if args.pending or args.accept or args.reject:
         try:
             if args.pending:
@@ -1463,6 +1700,7 @@ def main() -> int:
                     print("nothing pending")
             else:
                 print(accept_task(cfg, args.accept, force=args.force) if args.accept else reject_task(cfg, args.reject))
+                write_status(cfg)
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -1499,7 +1737,17 @@ def main() -> int:
                 print(f"         ...but it is paused: {problem}", file=sys.stderr)
             print("!" * 70, file=sys.stderr)
         interval = max(1, _int(cfg, "poll_seconds", 20))
+        drive_problem = None
         while True:
+            problem = drive_sync_problem(cfg)
+            if problem != drive_problem:  # tell the user once per change, not every poll
+                if problem:
+                    print(f"warning: {problem}", file=sys.stderr)
+                    _send_all(cfg, _channels(cfg), "AI-Bridge: Google Drive", "แอป Google Drive ไม่ได้เปิดอยู่ "
+                              "AiPASS จะไม่เห็นผลใหม่ เปิดแอป Google Drive ก่อน")
+                elif drive_problem:
+                    print("Google Drive app is running again", file=sys.stderr)
+                drive_problem = problem
             summary = scan_once(cfg, quiet=True)
             if any(summary.get(k) for k in ("accepted", "rejected", "auth_required", "runs", "deferred", "stale")):
                 print(json.dumps(summary, ensure_ascii=False))

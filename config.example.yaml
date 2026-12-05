@@ -97,6 +97,12 @@ results_diff_chars: 20000
 # ครั้งแรกที่ browser ดึงผล (ยังไม่เคยดึง) ย้อนหลังกี่ชั่วโมง
 results_first_hours: 6
 
+# ไฟล์สถานะใน bridge_root ให้ AiPASS อ่านผ่าน Google Drive connector (off = ไม่เขียน)
+# มีคำสั่ง setup/verify งานที่รัน/รอคิว และผลล่าสุด เขียนใหม่เฉพาะตอนมีอะไรเปลี่ยน
+status_file: STATUS.md
+# ผลล่าสุดใน STATUS.md ย้อนหลังกี่ชั่วโมง
+status_hours: 24
+
 # !!! โหมดอันตราย (เหมือน --dangerously-skip-permissions ของ Claude) ค่าเริ่มต้นปิด !!!
 # งานที่เทสต์ผ่าน (done) ถูก merge เข้า auto_accept_branch ให้เลยโดยไม่มีคนตรวจ
 # ยังปลอดภัยระดับหนึ่ง: ต้องมี verify_command, merge เฉพาะเมื่อโปรเจกต์อยู่บน auto_accept_branch,
