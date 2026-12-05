@@ -364,6 +364,11 @@ Drive จึงไม่ต้องอัปโหลดทุก 20 วิน�
 - ต้องมี `verify_command` และต้องผ่าน งานที่ไม่ผ่านไม่ถูก merge
 - merge เฉพาะเมื่อโปรเจกต์ checkout อยู่ที่ `auto_accept_branch` ถ้าคุณสลับไป branch อื่น จะหยุดชั่วคราว
 - checkout ไม่สะอาด หรือ merge แล้ว conflict = ไม่ทำอะไร งานรอให้คนตรวจเหมือนเดิม
+- **กันการแก้เทสต์ให้ผ่าน (`test_guard`, เปิดเป็นค่าเริ่มต้น):** ถ้า diff ลบไฟล์เทสต์, ทำให้บรรทัด
+  assertion ในไฟล์เทสต์ลดลง (แก้ assertion เดิมไม่นับ) หรือเพิ่ม skip เช่น `t.Skip`, `@pytest.mark.skip`,
+  `it.skip` งานยังเป็น `done` บน branch ของมัน แต่จะไม่ถูก merge อัตโนมัติ แจ้งเตือน สรุปผล และ
+  `STATUS.md` จะขึ้น WARNING พร้อมรายการที่เจอ ให้คนตรวจก่อน `--accept`
+  เป็นการเดาจาก diff ไม่ใช่การพิสูจน์ ปิดได้ด้วย `test_guard: false`
 - ไม่ push ขึ้น GitLab/GitHub ตัวกัน secret / คำสั่งอันตราย / `HUMAN_AUTH_ONLY` ทำงานเหมือนเดิม
 - แจ้งเตือนบอก sha ของ merge พร้อมคำสั่งย้อน `git revert -m 1 <sha>` และสรุปผลที่ส่งให้ AiPASS
   ยังแนบ diff ให้รีวิวย้อนหลัง
@@ -416,6 +421,7 @@ Drive จึงไม่ต้องอัปโหลดทุก 20 วิน�
 | `results_diff_chars` | ตัด diff ในสรุปผลต่องานที่กี่ตัวอักษร (ถ้าถูกตัดจะบอกไว้) | `20000` |
 | `dangerously_auto_accept` | **อันตราย** merge งานที่เทสต์ผ่านให้เลยโดยไม่มีคนตรวจ | `false` |
 | `auto_accept_branch` | branch เดียวที่ auto-accept ยอม merge เข้า | `main` |
+| `test_guard` | ไม่ auto-accept งานที่ลบ ข้าม หรือลด assertion ในเทสต์ ให้คนตรวจก่อน | `true` |
 | `results_port` | พอร์ต (127.0.0.1) ที่ปุ่มดึงผลใน extension อ่าน `0` = ปิด | `8765` |
 | `status_file` | ชื่อไฟล์สถานะใน `bridge_root` ที่ AiPASS อ่านจาก Drive (`off` = ปิด) | `STATUS.md` |
 | `status_hours` | ผลล่าสุดใน `STATUS.md` ย้อนหลังกี่ชั่วโมง | `24` |

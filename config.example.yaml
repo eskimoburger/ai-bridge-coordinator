@@ -109,6 +109,9 @@ status_hours: 24
 # checkout ไม่สะอาดหรือ conflict = ไม่ merge (รอคนตรวจ), ไม่ push ขึ้น remote, ย้อนได้ด้วย git revert -m 1 <sha>
 dangerously_auto_accept: false
 auto_accept_branch: main
+# ไม่ auto-accept งานที่ diff ลบไฟล์เทสต์ ลด assertion หรือเพิ่ม skip (ทางลัดที่ทำให้ verify ผ่าน)
+# งานยัง done รอให้คนตรวจ แจ้งเตือนและสรุปผลขึ้น WARNING (false = ปิด)
+test_guard: true
 
 # (ไม่บังคับ) โฟลเดอร์คลังโน้ตที่จะเชื่อมเข้ามาในสะพาน
 # ถ้าใส่ ระบบจะสร้างลิงก์ AI-Bridge/vault -> พาธนี้ให้อัตโนมัติ

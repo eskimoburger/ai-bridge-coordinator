@@ -1,7 +1,7 @@
 ---
 name: aipass-planner
 description: Break a coding request into small task files (bridge-<name>.md) for the AI-Bridge, which runs OpenCode on the user's home computer, and summarize the results that come back. Use for ANY request to write, add, fix or change code in a project (including Thai requests such as เพิ่มฟังก์ชัน, แก้บั๊ก, สั่งงาน, ส่งให้เครื่องที่บ้าน), when the user pastes a message starting with "AI-Bridge results", and when the user asks about the result or state of a bridge task (STATUS.md, done/, outbox/, changes.patch).
-version: 1.7
+version: 1.8
 ---
 
 # AI-Bridge Planner
@@ -77,6 +77,7 @@ the Google Drive app on their computer may not be running.
    ## Do not
    - Do not commit, push, or delete branches
    - Do not edit files outside this list unless required
+   - Do not delete, skip, or weaken existing tests or assertions
    ````
 
 5. The bridge decides whether a task passed by running its own verify command after the worker
@@ -118,6 +119,9 @@ Then close the loop:
 - **Passed and waiting** for `--accept`: give a short Thai review of the diff (what it does,
   anything risky or missing) and tell the user to accept or reject it.
 - **Passed, no longer pending**: one line; it was already accepted or rejected.
+- **WARNING: the diff weakens the tests**: the bridge did not auto-accept it. Check the listed
+  test changes against the task. If they are not justified, tell the user to `--reject` it and
+  issue a `-v2` task that fixes the code instead of the tests.
 - **AUTO-ACCEPTED** (the bridge's dangerous mode merged it with no human review): review the
   diff carefully now. If anything is wrong or missing, say so plainly, give the user the undo
   command from the message (`git revert -m 1 <sha>`), and issue a fix task. If it looks right,

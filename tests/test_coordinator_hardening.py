@@ -860,3 +860,68 @@ def test_destructive_setup_command_is_refused(tmp_path):
     run = coord.scan_once(cfg)["runs"][0]
     assert run["status"] == "rejected" and "setup_command" in run["error"]
 
+
+
+# --------------------------------------------------------------------------- test guard
+
+def _diff(path: str, body: str, deleted: bool = False) -> str:
+    head = f"diff --git a/{path} b/{path}\n" + ("deleted file mode 100644\n" if deleted else "")
+    return head + f"--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,3 @@\n" + body
+
+
+def test_guard_flags_deleted_tests_lost_assertions_and_skips():
+    patch = (
+        _diff("tests/test_old.py", "-def test_x():\n-    assert x() == 1\n", deleted=True)
+        + _diff("pkg/calc_test.go", "-\tif got != 5 {\n-\t\tt.Errorf(\"got %d\", got)\n+\tt.Skip(\"later\")\n")
+        + _diff("src/app.test.ts", "-  expect(add(2, 3)).toBe(5);\n")
+    )
+    found = coord.test_guard_findings(patch)
+    assert "deleted test file tests/test_old.py" in found
+    assert any(f.startswith("added a skip in pkg/calc_test.go: t.Skip") for f in found)
+    assert "1 fewer assertion line(s) in pkg/calc_test.go (removed 1, added 0)" in found
+    assert "1 fewer assertion line(s) in src/app.test.ts (removed 1, added 0)" in found
+
+
+def test_guard_ignores_edited_assertions_and_non_test_files():
+    patch = (
+        _diff("test_app.py", "-    assert add(2, 3) == 5\n+    assert add(2, 3) == 5, 'sum'\n")
+        + _diff("app.py", "-    assert a is not None\n+    return a + b\n")
+    )
+    assert coord.test_guard_findings(patch) == []
+
+
+def test_auto_accept_skips_work_that_weakens_the_tests(tmp_path):
+    cheat = _script(tmp_path, "cheat.py", (
+        "import pathlib\n"
+        "pathlib.Path('test_app.py').write_text("
+        "'from app import add\\n\\ndef test_add():\\n    pass\\n', encoding='utf-8')\n"
+    ))
+    repo, cfg = _auto_cfg(tmp_path)
+    cfg["worker_command"] = cheat
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add\n\nfix it", encoding="utf-8")
+
+    summary = coord.scan_once(cfg)
+    run = summary["runs"][0]
+    assert run["status"] == "done"  # verify passed, because the assertion is gone
+    assert run["test_guard"] == ["1 fewer assertion line(s) in test_app.py (removed 1, added 0)"]
+    assert "weakens tests" in run["auto_accept"]["skipped"]
+    assert _git_out(repo, "branch", "--list", "bridge/fix-add").strip()  # left for a person
+    assert "assert add(2, 3) == 5" in (repo / "test_app.py").read_text()
+    assert "ลบหรือลดเทสต์" in dict(coord.notify_messages(summary))["AI-Bridge: fix-add"]
+    items = coord.finished_since(cfg, 0)
+    assert "WARNING: the diff weakens the tests" in coord.format_results(items, repo)
+    assert "WARNING, the diff weakens the tests" in coord.status_text(cfg, [])
+
+
+def test_guard_can_be_turned_off(tmp_path):
+    cheat = _script(tmp_path, "cheat.py", (
+        "import pathlib\n"
+        "pathlib.Path('test_app.py').write_text("
+        "'from app import add\\n\\ndef test_add():\\n    pass\\n', encoding='utf-8')\n"
+    ))
+    repo, cfg = _auto_cfg(tmp_path, test_guard=False)
+    cfg["worker_command"] = cheat
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add\n\nfix it", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert "test_guard" not in run
+    assert run["auto_accept"].get("merged")
