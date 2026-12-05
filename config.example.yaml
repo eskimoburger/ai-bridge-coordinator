@@ -73,8 +73,11 @@ worker_command: "python worker.py --task {task_file} --out {outbox_dir}"
 # โมเดลที่ใช้เป็นตัวทำ (ส่งผ่าน {model})
 model: example-free-model
 
-# ช่องทางแจ้งเตือน: none | file | webhook (ยังไม่ได้ใช้ในโค้ด สงวนไว้)
+# แจ้งเตือนเมื่อจบงาน / ใบงานถูกปฏิเสธ / รอคนทำ: none | mac | webhook (ใส่หลายตัวคั่นด้วย ,)
+#   mac     = แจ้งเตือนมุมจอ macOS
+#   webhook = POST ข้อความไปที่ notify_webhook เช่น https://ntfy.sh/<ชื่อ topic ที่เดายาก> แล้วติดตั้งแอป ntfy บนมือถือ
 notify_channel: none
+# notify_webhook: https://ntfy.sh/my-secret-bridge-topic
 
 # (ไม่บังคับ) โฟลเดอร์คลังโน้ตที่จะเชื่อมเข้ามาในสะพาน
 # ถ้าใส่ ระบบจะสร้างลิงก์ AI-Bridge/vault -> พาธนี้ให้อัตโนมัติ

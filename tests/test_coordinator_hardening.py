@@ -477,3 +477,58 @@ def test_accept_refuses_task_that_did_not_pass(tmp_path):
 
     coord.accept_task(cfg, "broken", force=True)  # explicit override still possible
     assert (repo / "NOTES.md").exists()
+
+
+# ------------------------------------------------------------------ notifications
+
+def test_notify_messages_cover_runs_rejections_and_auth():
+    summary = {
+        "runs": [{"task_id": "fix-add", "status": "done", "branch": "bridge/fix-add"},
+                 {"task_id": "broken", "status": "verify-failed", "branch": "bridge/broken"}],
+        "rejected": [{"task": "danger.md", "reasons": ["rm_force"]}],
+        "auth_required": [{"task": "login.md", "reason": "human_auth_only"}],
+    }
+    msgs = coord.notify_messages(summary)
+    assert ("AI-Bridge: fix-add", "เสร็จ เทสต์ผ่าน ✓ — ตรวจรับ: --accept fix-add") in msgs
+    assert any(t == "AI-Bridge: broken" and "ไม่ผ่าน" in m for t, m in msgs)
+    assert any(t == "AI-Bridge: danger" for t, _ in msgs)
+    assert any(t == "AI-Bridge: login" and "auth-queue" in m for t, m in msgs)
+    assert coord.notify_messages({"runs": [], "rejected": [], "auth_required": []}) == []
+
+
+def test_notify_is_off_by_default_and_never_raises(monkeypatch):
+    calls = []
+    monkeypatch.setattr(coord, "_send_mac", lambda t, m: calls.append((t, m)))
+    summary = {"runs": [{"task_id": "x", "status": "done"}]}
+    assert coord.notify({}, summary) == 0 and calls == []
+
+    def boom(t, m):
+        raise OSError("no notification center")
+    monkeypatch.setattr(coord, "_send_mac", boom)
+    monkeypatch.setattr(coord.sys, "platform", "darwin")
+    assert coord.notify({"notify_channel": "mac"}, summary) == 0  # failure swallowed
+
+
+def test_notify_webhook_posts_utf8(tmp_path):
+    import http.server
+    import threading
+    got = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            got["title"] = self.headers["Title"]
+            got["body"] = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.handle_request, daemon=True).start()
+    cfg = {"notify_channel": "webhook", "notify_webhook": f"http://127.0.0.1:{srv.server_port}/t"}
+    sent = coord.notify(cfg, {"runs": [{"task_id": "แก้บั๊ก", "status": "done"}]})
+    srv.server_close()
+    assert sent == 1
+    assert got["body"].startswith("เสร็จ")
+    assert got["title"].startswith("=?UTF-8?B?")  # Thai title RFC 2047 encoded

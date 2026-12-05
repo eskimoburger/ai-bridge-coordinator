@@ -333,7 +333,8 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
 | `verify_minutes` | เวลาสูงสุดของ `verify_command` | `10` |
 | `worker_command` | คำสั่งรันงาน (`{task_file}`, `{outbox_dir}`, `{work_dir}`, `{repo_dir}`, `{task_id}`, `{model}` — quote ให้อัตโนมัติ) | ปรับตามเครื่อง |
 | `model` | ชื่อโมเดลฟรีที่ใช้เป็นตัวทำ (ส่งผ่าน `{model}`) | ใส่รุ่นที่คุณมีสิทธิ์ |
-| `notify_channel` | ช่องทางแจ้งเตือน | `none` |
+| `notify_channel` | แจ้งเตือนเมื่อจบงาน: `none` / `mac` / `webhook` (คั่นด้วย `,`) | `mac` |
+| `notify_webhook` | URL สำหรับ `webhook` เช่น `https://ntfy.sh/<topic>` (ส่งเข้ามือถือผ่านแอป ntfy) | - |
 | `vault_path` | (ไม่บังคับ) คลังโน้ตที่จะเชื่อมลิงก์ `AI-Bridge/vault` | `./simple-brain-vault` |
 
 ## วิธีปรับจูนตามเครื่องของแต่ละคน

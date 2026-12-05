@@ -29,6 +29,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -40,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -775,9 +777,81 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                                  ensure_ascii=False) + "\n")
     if not quiet:
         print(json.dumps(summary, ensure_ascii=False))
+    notify(cfg, summary)
     if _STOPPING.is_set():
         raise KeyboardInterrupt
     return summary
+
+
+# --------------------------------------------------------------------------- notify
+
+_STATUS_TH = {
+    "done": "เสร็จ เทสต์ผ่าน ✓",
+    "verify-failed": "เทสต์ไม่ผ่าน ✗",
+    "no-evidence": "ไม่ได้แก้อะไร",
+    "timeout": "เกินเวลา",
+    "failed": "ตัวทำล้ม",
+    "error": "ผิดพลาด",
+    "interrupted": "ถูกหยุดกลางทาง",
+}
+
+
+def notify_messages(summary: dict) -> list[tuple[str, str]]:
+    """(title, message) pairs worth telling a person about after a scan."""
+    out = []
+    for run in summary.get("runs", []):
+        status = run.get("status", "?")
+        task = run.get("task_id") or Path(run.get("task", "?")).stem
+        msg = _STATUS_TH.get(status, status)
+        if status == "done" and run.get("branch"):
+            msg += f" — ตรวจรับ: --accept {task}"
+        out.append((f"AI-Bridge: {task}", msg))
+    for item in summary.get("rejected", []):
+        task = Path(item.get("task", "?")).stem
+        out.append((f"AI-Bridge: {task}", "ใบงานถูกปฏิเสธ (ติดกฎความปลอดภัย)"))
+    for item in summary.get("auth_required", []):
+        task = Path(item.get("task", "?")).stem
+        out.append((f"AI-Bridge: {task}", "รอให้คนทำเอง (auth-queue)"))
+    return out
+
+
+def _send_mac(title: str, message: str) -> None:
+    # Text goes in as argv, never into the AppleScript source, so task names cannot inject code.
+    script = ["-e", "on run argv", "-e",
+              "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"]
+    subprocess.run(["osascript", *script, title, message], capture_output=True, timeout=10)
+
+
+def _send_webhook(url: str, title: str, message: str) -> None:
+    # Plain-text POST with a Title header: works as-is with ntfy.sh (phone push) and most webhooks.
+    # Non-ASCII titles (Thai task names) are sent RFC 2047 encoded, which ntfy decodes.
+    if not title.isascii():
+        title = "=?UTF-8?B?" + base64.b64encode(title.encode("utf-8")).decode("ascii") + "?="
+    req = urllib.request.Request(url, data=message.encode("utf-8"), method="POST",
+                                 headers={"Title": title, "Content-Type": "text/plain; charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=10):
+        pass
+
+
+def notify(cfg: dict, summary: dict) -> int:
+    """Send scan results to each channel in ``notify_channel`` (mac, webhook). Never raises."""
+    channels = {c.strip().lower() for c in str(cfg.get("notify_channel", "none") or "none").split(",")}
+    channels.discard("none")
+    channels.discard("")
+    sent = 0
+    for title, message in notify_messages(summary) if channels else []:
+        for channel in channels:
+            try:
+                if channel == "mac" and sys.platform == "darwin":
+                    _send_mac(title, message)
+                elif channel == "webhook" and cfg.get("notify_webhook"):
+                    _send_webhook(str(cfg["notify_webhook"]), title, message)
+                else:
+                    continue
+                sent += 1
+            except Exception as exc:  # a notification must never stop the bridge
+                print(f"[notify] {channel} failed: {exc}", file=sys.stderr)
+    return sent
 
 
 # --------------------------------------------------------------------------- review
