@@ -232,6 +232,68 @@ AiPASS (ผ่าน Google Drive connector) เขียนใบงานล�
 เป็นพาธ absolute นอก Drive เช่น `working_dir: ~/ai-bridge-work` — เมื่อเป็นพาธ absolute
 โฟลเดอร์เลนจะอยู่ที่นั่นแทน `bridge_root/working`
 
+## ใช้ Gemini บนเว็บ (บัญชี Google Workspace) เป็นสมองวางแผน
+
+Gemini บนเว็บด้วยบัญชี Workspace สร้างไฟล์ markdown แล้ว export ไป Drive ได้ แต่ไฟล์จะไปอยู่
+หน้าแรก My Drive เสมอ (เลือกโฟลเดอร์ไม่ได้) จึงตั้งให้สะพานดึงไฟล์จากตรงนั้น:
+
+```yaml
+bridge_root: ~/Library/CloudStorage/GoogleDrive-<บัญชี>/My Drive/AI-Bridge
+extra_inbox: ~/Library/CloudStorage/GoogleDrive-<บัญชี>/My Drive
+extra_inbox_prefix: bridge-
+```
+
+- ให้ Gemini ตั้งชื่อใบงานเป็น `bridge-<ชื่องาน>.md` แล้ว export ไป Google Drive
+- สะพานย้ายไฟล์ที่นิ่งครบ `min_age_seconds` เข้า `inbox/` และตัด prefix ออก
+  (`bridge-fix-add.md` → `inbox/fix-add.md`) ไฟล์อื่นในหน้าแรก My Drive ไม่ถูกแตะ
+- ขากลับ Gemini อ่าน `AI-Bridge/done/` และ `outbox/` ใน Drive ได้เอง ไม่ต้อง copy patch ไปวาง
+- ใช้คำสั่งใน `skills/aipass-planner/SKILL.md` เป็น instructions ของ Gem ได้
+
+ทดสอบจริงแล้ว: ไฟล์ที่ Gemini export ออกมาเป็น UTF-8 text `.md` ภาษาไทยไม่เพี้ยน
+
+> `scan_secrets.py` สแกนเฉพาะไฟล์ที่ git จะ publish (ข้ามไฟล์ใน `.gitignore`) จึงไม่ฟ้อง
+> `config.yaml` ที่มีอีเมลอยู่ในพาธ Google Drive
+
+## ส่งใบงานจาก AiPASS / Gemini Enterprise ด้วย Chrome extension
+
+AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟล์ไป Drive ไม่ได้
+โฟลเดอร์ `extension/` เป็น Chrome extension ที่เพิ่มปุ่ม **ส่งเข้า AI-Bridge** ใต้บล็อกใบงาน
+กดแล้วไฟล์ถูกบันทึกเป็น `~/Downloads/ai-bridge/bridge-<ชื่องาน>.md` แล้วสะพานหยิบไปทำ
+
+ติดตั้ง (ครั้งเดียว):
+
+1. เปิด `chrome://extensions` แล้วเปิด **Developer mode** (มุมขวาบน)
+2. กด **Load unpacked** แล้วเลือกโฟลเดอร์ `extension/` ของ repo นี้
+3. เพิ่มโฟลเดอร์ดาวน์โหลดเข้า `extra_inbox` ใน `config.yaml` (คั่นด้วย `|`):
+
+   ```yaml
+   extra_inbox: ~/Library/CloudStorage/GoogleDrive-<บัญชี>/My Drive | ~/Downloads/ai-bridge
+   ```
+
+4. เปิด `chrome://settings/downloads` แล้วตรวจสองอย่าง
+   - **Location** ต้องเป็น `~/Downloads` ถ้าเป็นโฟลเดอร์อื่น ไฟล์จะไปอยู่ `<โฟลเดอร์นั้น>/ai-bridge/`
+     ให้แก้ `extra_inbox` ตาม
+   - ปิด **Ask where to save each file before downloading** ไม่อย่างนั้นอาจมีหน้าต่างถามทุกครั้ง
+
+ใช้งาน:
+
+- **ปุ่มใต้บล็อก:** ปุ่มจะขึ้นเฉพาะบล็อกโค้ดที่มีหัวข้อ `## Goal` / `## Acceptance criteria`
+  (หรือ `## เป้าหมาย` / `## เกณฑ์ผ่าน`) ปุ่มอาจขึ้นก่อน Gemini พิมพ์จบ ให้รอจบก่อนค่อยกด
+  แล้วยืนยันชื่องาน
+- **คลิกขวา:** เลือกข้อความใบงานแล้วคลิกขวา **ส่งเข้า AI-Bridge** ใช้ได้ทุกเว็บ
+  เป็นทางสำรองเมื่อหน้าเว็บเปลี่ยนจนปุ่มไม่ขึ้น หรือใบงานไม่ได้อยู่ในบล็อกโค้ด
+  (ถ้าเลือกจากข้อความที่ render แล้ว เครื่องหมาย `#` จะหายไป แต่ OpenCode ยังอ่านใบงานได้)
+
+ข้อควรรู้:
+
+- ไฟล์ลงเครื่องที่เปิด Chrome ถ้าสะพานรันอยู่คนละเครื่อง ให้ชี้ `extra_inbox` ไปโฟลเดอร์ที่ซิงก์ข้ามเครื่องแทน
+- extension ขอสิทธิ์ `downloads`, `contextMenus`, `scripting`, `activeTab` และอ่านได้เฉพาะหน้า
+  AiPASS / Gemini ไม่ส่งข้อมูลออกนอกเครื่อง ไม่มีไลบรารีภายนอก
+- Chrome ที่องค์กรควบคุมอาจปิด Developer mode (นโยบาย `ExtensionDeveloperModeSettings`)
+  ถ้าเปิดไม่ได้ ต้องขอ admin หรือใช้ Chrome profile ส่วนตัว
+- ถ้ารันสะพานผ่าน launchd macOS อาจกันไม่ให้อ่าน `~/Downloads` ให้เพิ่ม python ใน
+  Full Disk Access (System Settings → Privacy & Security)
+
 ## การตั้งค่า (`config.yaml`)
 
 | คีย์ | ความหมาย | ค่าแนะนำ |

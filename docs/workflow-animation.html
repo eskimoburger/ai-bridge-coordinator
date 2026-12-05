@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-Bridge Workflow</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Sans+Thai:wght@400;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: var(--card, #ffffff);
+    --ink: var(--foreground, #0f172a);
+    --sub: var(--muted-foreground, #5b6475);
+    --zone: var(--secondary, #f1f4fa);
+    --line: var(--border, #cfd6e3);
+    --c-blue: #2f5ee6;
+    --c-purple: #6d3df0;
+    --c-teal: #0f766e;
+    --c-green: #15803d;
+    --c-orange: #c2570c;
+    --c-red: #d42626;
+    --c-amber: #a16207;
+    --on-c: #ffffff;
+    --font: "IBM Plex Sans", "IBM Plex Sans Thai", var(--font-sans, system-ui), sans-serif;
+    --mono: "IBM Plex Mono", var(--font-mono, ui-monospace), Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper: var(--card, #121a2e);
+      --ink: var(--foreground, #e6eaf3);
+      --sub: var(--muted-foreground, #97a3ba);
+      --zone: var(--secondary, #18223a);
+      --line: var(--border, #34425f);
+      --c-blue: #6b93ff; --c-purple: #a585ff; --c-teal: #2cc9c6;
+      --c-green: #3ccf72; --c-orange: #ff9d3a; --c-red: #ff6b6f; --c-amber: #f0b429;
+      --on-c: #0b1020;
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper: var(--card, #121a2e);
+    --ink: var(--foreground, #e6eaf3);
+    --sub: var(--muted-foreground, #97a3ba);
+    --zone: var(--secondary, #18223a);
+    --line: var(--border, #34425f);
+    --c-blue: #6b93ff; --c-purple: #a585ff; --c-teal: #2cc9c6;
+    --c-green: #3ccf72; --c-orange: #ff9d3a; --c-red: #ff6b6f; --c-amber: #f0b429;
+      --on-c: #0b1020;
+  }
+  body { margin: 0; font-family: var(--font); color: var(--ink); }
+  .wrap { max-width: 1280px; margin: 0 auto; }
+  .stage {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: var(--radius, 14px);
+    overflow: hidden;
+  }
+  svg { display: block; width: 100%; height: auto; font-family: var(--font); }
+
+  .zone rect { fill: var(--zone); stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 7 7; }
+  .zone text { fill: var(--sub); font-size: 15px; font-weight: 700; letter-spacing: .09em; }
+  .h1 { fill: var(--ink); font-size: 34px; font-weight: 700; }
+  .h2 { fill: var(--sub); font-size: 18px; font-weight: 600; }
+  .lanes-label { fill: var(--sub); font-size: 13px; font-weight: 700; letter-spacing: .08em; }
+
+  .node { transition: opacity .35s; transform-box: fill-box; transform-origin: center; }
+  .node .box { fill: var(--paper); stroke: var(--line); stroke-width: 1.6; transition: stroke .3s, stroke-width .3s; }
+  .node .accent { fill: var(--c); }
+  .node .title { fill: var(--ink); font-size: 19px; font-weight: 700; }
+  .node .subt { fill: var(--sub); font-size: 13.5px; font-family: var(--mono); }
+  .node.chip .title { font-size: 13px; font-family: var(--mono); font-weight: 600; fill: var(--c); }
+  .node.chip .box { fill: color-mix(in srgb, var(--c) 9%, var(--paper)); }
+  .node.active .box { stroke: var(--c); stroke-width: 3; filter: drop-shadow(0 0 10px color-mix(in srgb, var(--c) 45%, transparent)); }
+  .node.dim { opacity: .42; }
+  .badge circle { fill: var(--c); }
+  .badge text { fill: var(--on-c); font-size: 15px; font-weight: 700; }
+  .bar-bg { fill: var(--line); }
+  .bar { fill: var(--c-green); }
+
+  .edge { fill: none; stroke: var(--line); stroke-width: 2.2; transition: stroke .3s; }
+  .edge.active { stroke: var(--c); stroke-width: 2.6; stroke-dasharray: 9 7; animation: dash .7s linear infinite; }
+  @keyframes dash { to { stroke-dashoffset: -16; } }
+  @media (prefers-reduced-motion: reduce) { .edge.active { animation: none; } }
+
+  .token .halo { opacity: .22; }
+  .token .doc { fill: var(--paper); stroke-width: 2.4; }
+  .token .ln { stroke-width: 2; stroke-linecap: round; }
+  .mark circle { stroke: var(--paper); stroke-width: 3; }
+  .mark text { fill: var(--on-c); font-size: 17px; font-weight: 700; }
+
+  .caption {
+    display: flex; gap: 14px; align-items: flex-start;
+    padding: 16px; margin-top: 10px;
+    background: var(--zone); border-radius: var(--radius, 14px);
+    min-height: 74px;
+  }
+  .num {
+    flex: none; width: 40px; height: 40px; border-radius: 50%;
+    display: grid; place-items: center;
+    color: var(--on-c); font-weight: 700; font-size: 18px; background: var(--c-blue);
+    transition: background .3s;
+  }
+  .cap-title { font-weight: 700; font-size: 17px; margin: 0 0 4px; }
+  .cap-desc { margin: 0; font-size: 14.5px; line-height: 1.55; color: var(--sub); }
+  .cap-desc code { font-family: var(--mono); font-size: 13px; color: var(--ink); }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .controls button {
+    font: 600 13px var(--font); color: var(--ink);
+    background: var(--paper); border: 1px solid var(--line);
+    border-radius: 999px; padding: 7px 14px; cursor: pointer;
+  }
+  .controls button:hover { border-color: var(--c-blue); }
+  .controls button[aria-pressed="true"] { background: var(--c-blue); border-color: var(--c-blue); color: var(--on-c); }
+  .dots { display: flex; gap: 6px; margin-left: auto; }
+  .dots button { width: 34px; height: 34px; padding: 0; border-radius: 50%; font-size: 12px; }
+  .spacer { flex: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="stage">
+    <svg id="svg" viewBox="0 0 1280 700" role="img" aria-labelledby="svgTitle">
+      <title id="svgTitle">AI-Bridge Coordinator workflow animation</title>
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="context-stroke"></path>
+        </marker>
+      </defs>
+      <text class="h1" x="40" y="58">AI-Bridge Coordinator</text>
+      <text class="h2" id="subtitle" x="430" y="57"></text>
+      <g id="zones"></g>
+      <g id="edges"></g>
+      <g id="nodes"></g>
+      <g id="marks"></g>
+      <g id="tokens"></g>
+    </svg>
+  </div>
+
+  <div class="caption" aria-live="polite">
+    <div class="num" id="capNum">1</div>
+    <div>
+      <p class="cap-title" id="capTitle"></p>
+      <p class="cap-desc" id="capDesc"></p>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button id="prev" aria-label="Previous step">◀</button>
+    <button id="play" aria-label="Pause">❚❚</button>
+    <button id="next" aria-label="Next step">▶</button>
+    <button id="speed">1×</button>
+    <button id="lang">ไทย</button>
+    <div class="dots" id="dots"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const NS = "http://www.w3.org/2000/svg";
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, attrs = {}, parent) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+  const C = (name) => `var(--c-${name})`;
+  let lang = "en";
+  const tr = (pair) => (Array.isArray(pair) ? pair[lang === "en" ? 0 : 1] : pair);
+
+  // ------------------------------------------------------------------ layout
+  const ZONES = [
+    { x: 28, y: 90, w: 244, h: 590, label: ["CLOUD · PLANNER", "คลาวด์ · วางแผน"] },
+    { x: 296, y: 90, w: 700, h: 590, label: ["YOUR COMPUTER · COORDINATOR", "คอมของคุณ · ตัวประสานงาน"] },
+    { x: 1022, y: 90, w: 230, h: 590, label: ["REVIEW", "ตรวจผล"] },
+  ];
+
+  const LANES = ["fix-login", "add-search", "refactor-db"];
+  const laneY = (i) => 340 + i * 100;
+  const NODES = [
+    { id: "you", x: 58, y: 135, w: 184, h: 64, c: "blue", t: ["You", "คุณ"], s: ["phone · tablet", "มือถือ · แท็บเล็ต"], badge: 1 },
+    { id: "aipass", x: 58, y: 285, w: 184, h: 64, c: "blue", t: "AiPASS", s: "Gemini 4 Carbon" },
+    { id: "drive", x: 58, y: 435, w: 184, h: 64, c: "blue", t: "Google Drive", s: "AI-Bridge/inbox/", badge: 2 },
+    { id: "settle", x: 326, y: 135, w: 168, h: 64, c: "purple", t: ["Settle check", "รอไฟล์นิ่ง"], s: "min_age_seconds", badge: 3 },
+    { id: "screen", x: 522, y: 135, w: 184, h: 64, c: "purple", t: ["Screen", "คัดกรอง"], s: ["secrets · danger", "ความลับ · คำสั่งอันตราย"], badge: 4 },
+    { id: "reject", x: 522, y: 236, w: 88, h: 40, c: "red", t: "rejected", chip: true },
+    { id: "auth", x: 618, y: 236, w: 88, h: 40, c: "amber", t: "auth-q", chip: true },
+    { id: "claim", x: 742, y: 135, w: 226, h: 64, c: "purple", t: ["Claim + worktree", "รับงาน + worktree"], s: "working/<id>", badge: 5 },
+    ...LANES.flatMap((name, i) => [
+      { id: `wt${i}`, x: 340, y: laneY(i), w: 186, h: 64, c: "teal", t: "git worktree", s: `bridge/${name}` },
+      { id: `wk${i}`, x: 556, y: laneY(i), w: 196, h: 64, c: "green", t: "OpenCode", s: "DeepSeek V4.1 Flash", badge: i === 0 ? 6 : 0, bar: true },
+      { id: `vf${i}`, x: 782, y: laneY(i), w: 186, h: 64, c: "green", t: "verify_command", s: "pytest -q", badge: i === 0 ? 7 : 0 },
+    ]),
+    { id: "failed", x: 782, y: 628, w: 186, h: 38, c: "red", t: "done/*.verify-failed", chip: true },
+    { id: "sync", x: 1046, y: 135, w: 182, h: 64, c: "orange", t: ["Drive sync", "ซิงก์กลับ Drive"], s: ["results on phone", "ดูผลบนมือถือ"] },
+    { id: "outbox", x: 1046, y: 340, w: 182, h: 64, c: "orange", t: "outbox/", s: "changes.patch", badge: 8 },
+    { id: "review", x: 1046, y: 460, w: 182, h: 64, c: "orange", t: ["You review", "คุณตรวจ"], s: ["read the patch", "อ่าน patch"] },
+    { id: "merge", x: 1046, y: 580, w: 182, h: 64, c: "orange", t: "git merge", s: "bridge/<id> → main" },
+  ];
+  const N = Object.fromEntries(NODES.map((n) => [n.id, n]));
+  const cy = (id) => N[id].y + N[id].h / 2;
+
+  const EDGES = [
+    { id: "e1", c: "blue", step: 1, pts: [[150, 199], [150, 285]] },
+    { id: "e2", c: "blue", step: 2, pts: [[150, 349], [150, 435]] },
+    { id: "e3", c: "blue", step: 3, pts: [[242, 467], [284, 467], [284, 167], [326, 167]] },
+    { id: "e4", c: "purple", step: 4, pts: [[494, 167], [522, 167]] },
+    { id: "e5", c: "red", step: 4, pts: [[566, 199], [566, 236]] },
+    { id: "e6", c: "amber", step: 4, pts: [[662, 199], [662, 236]] },
+    { id: "e7", c: "purple", step: 5, pts: [[706, 167], [742, 167]] },
+    ...LANES.flatMap((_, i) => [
+      { id: `e8_${i}`, c: "teal", step: 5, pts: [[855, 199], [855, 306], [318, 306], [318, cy(`wt${i}`)], [340, cy(`wt${i}`)]] },
+      { id: `e9_${i}`, c: "green", step: 6, pts: [[526, cy(`wk${i}`)], [556, cy(`wk${i}`)]] },
+      { id: `e10_${i}`, c: "green", step: 7, pts: [[752, cy(`vf${i}`)], [782, cy(`vf${i}`)]] },
+    ]),
+    { id: "e11", c: "red", step: 7, pts: [[875, 604], [875, 628]] },
+    ...[0, 1].map((i) => ({ id: `e12_${i}`, c: "green", step: 8, pts: [[968, cy(`vf${i}`)], [1008, cy(`vf${i}`)], [1008, cy("outbox")], [1046, cy("outbox")]] })),
+    { id: "e13", c: "orange", step: 8, pts: [[1137, 340], [1137, 199]] },
+    { id: "e14", c: "orange", step: 8, pts: [[1137, 404], [1137, 460]] },
+    { id: "e15", c: "orange", step: 8, pts: [[1137, 524], [1137, 580]] },
+  ];
+
+  // ------------------------------------------------------------------ story
+  const STEPS = [
+    { n: 1, t: 0.0, c: "blue", nodes: ["you", "aipass"],
+      title: ["Plan in the cloud", "วางแผนบนคลาวด์"],
+      desc: ["Chat with <b>Gemini 4 Carbon</b> on AiPASS from anywhere. It breaks the job into small task files.",
+             "คุยกับ <b>Gemini 4 Carbon</b> บน AiPASS จากที่ไหนก็ได้ ให้ AI แตกงานเป็นใบงาน <code>.md</code> ย่อย ๆ"] },
+    { n: 2, t: 1.6, c: "blue", nodes: ["aipass", "drive"],
+      title: ["Task lands in Google Drive", "ใบงานลง Google Drive"],
+      desc: ["AiPASS writes each task to <code>My Drive/AI-Bridge/inbox/</code> through the official Google Drive connector. No scraping, no bots.",
+             "AiPASS เขียนใบงานลง <code>My Drive/AI-Bridge/inbox/</code> ผ่าน Google Drive connector ทางการ ไม่มีบอทหรือการ scrape"] },
+    { n: 3, t: 3.2, c: "purple", nodes: ["drive", "settle"],
+      title: ["Sync & settle", "ซิงก์และรอไฟล์นิ่ง"],
+      desc: ["Drive for Desktop syncs the file to your computer. The coordinator waits until it is <code>min_age_seconds</code> old, so half-synced files are never picked up.",
+             "Drive for Desktop ซิงก์ไฟล์ลงเครื่อง สะพานรอจนไฟล์นิ่งครบ <code>min_age_seconds</code> จึงไม่หยิบไฟล์ที่ซิงก์ยังไม่เสร็จ"] },
+    { n: 4, t: 4.8, c: "purple", nodes: ["screen", "reject", "auth"],
+      title: ["Screen every task", "คัดกรองทุกใบงาน"],
+      desc: ["Secrets or destructive commands → <code>rejected</code>. Needs a login or CAPTCHA → <code>auth-queue</code> for a human. A tripwire, not a sandbox.",
+             "เจอข้อมูลลับหรือคำสั่งทำลาย → <code>rejected</code> ต้องล็อกอินหรือแคปชา → <code>auth-queue</code> รอคนยืนยัน (ด่านดักเบื้องต้น ไม่ใช่ sandbox)"] },
+    { n: 5, t: 6.8, c: "purple", nodes: ["claim", "wt0", "wt1", "wt2"],
+      title: ["Claim + git worktree", "รับงาน + แยก git worktree"],
+      desc: ["Each task moves to <code>working/&lt;id&gt;</code> and gets its own worktree on branch <code>bridge/&lt;id&gt;</code>. Your <code>main</code> is never touched.",
+             "ใบงานย้ายเข้า <code>working/&lt;id&gt;</code> และได้ worktree บน branch <code>bridge/&lt;id&gt;</code> ของตัวเอง <code>main</code> ไม่ถูกแตะ"] },
+    { n: 6, t: 8.6, c: "green", nodes: ["wt0", "wt1", "wt2", "wk0", "wk1", "wk2"],
+      title: ["Parallel coding lanes", "เลนเขียนโค้ดขนาน"],
+      desc: ["<b>OpenCode</b> (DeepSeek V4.1 Flash) edits code inside each worktree. Lanes scale with free RAM up to <code>max_lanes</code>; a lane past <code>round_minutes</code> is killed with all its child processes.",
+             "<b>OpenCode</b> (DeepSeek V4.1 Flash) แก้โค้ดใน worktree ของตัวเอง จำนวนเลนตาม RAM ว่างไม่เกิน <code>max_lanes</code> เลนที่เกิน <code>round_minutes</code> ถูกฆ่าพร้อม process ลูก"] },
+    { n: 7, t: 10.6, c: "green", nodes: ["wk0", "wk1", "wk2", "vf0", "vf1", "vf2", "failed"],
+      title: ["Verify gate · 0 tokens", "ด่านตรวจผล · 0 โทเค็น"],
+      desc: ["A real diff must exist and <code>verify_command</code> (pytest) must exit 0. No model call. Failing lanes go to <code>done/*.verify-failed</code>.",
+             "ต้องมีการแก้โค้ดจริง และ <code>verify_command</code> (pytest) ต้องผ่าน ไม่เรียกโมเดลเลย เลนที่ไม่ผ่านไป <code>done/*.verify-failed</code>"] },
+    { n: 8, t: 12.6, c: "orange", nodes: ["vf0", "vf1", "outbox", "sync", "review", "merge"],
+      title: ["Evidence → you review → merge", "หลักฐาน → คุณตรวจ → merge"],
+      desc: ["<code>changes.patch</code> lands in <code>outbox/</code> and syncs back to your phone. You read it, then <code>git merge bridge/&lt;id&gt;</code> yourself.",
+             "<code>changes.patch</code> ลง <code>outbox/</code> และซิงก์กลับขึ้นมือถือ คุณอ่านแล้ว <code>git merge bridge/&lt;id&gt;</code> เอง"] },
+  ];
+  const TOTAL = 17.2;
+
+  const TOKENS = [
+    { e: "e1", t: 0.3, d: 1.1, c: "blue" },
+    { e: "e2", t: 1.8, d: 1.1, c: "blue" },
+    { e: "e3", t: 3.3, d: 1.4, c: "blue" },
+    { e: "e4", t: 4.9, d: 0.5, c: "purple" },
+    { e: "e5", t: 5.6, d: 0.6, c: "red" },
+    { e: "e6", t: 5.9, d: 0.6, c: "amber" },
+    { e: "e7", t: 6.9, d: 0.6, c: "purple" },
+    ...[0, 1, 2].map((i) => ({ e: `e8_${i}`, t: 7.5 + i * 0.15, d: 1.0 + i * 0.1, c: "teal" })),
+    ...[0, 1, 2].map((i) => ({ e: `e9_${i}`, t: 8.7 + i * 0.2, d: 0.55, c: "green" })),
+    ...[0, 1, 2].map((i) => ({ e: `e10_${i}`, t: 10.7 + i * 0.15, d: 0.5, c: "green" })),
+    { e: "e11", t: 11.8, d: 0.5, c: "red" },
+    { e: "e12_0", t: 12.7, d: 0.9, c: "green" },
+    { e: "e12_1", t: 12.85, d: 1.0, c: "green" },
+    { e: "e13", t: 13.9, d: 0.8, c: "orange" },
+    { e: "e14", t: 14.0, d: 0.7, c: "orange" },
+    { e: "e15", t: 14.9, d: 0.7, c: "orange" },
+  ];
+  const MARKS = [
+    { node: "vf0", t: 11.3, sym: "✓", c: "green" },
+    { node: "vf1", t: 11.45, sym: "✓", c: "green" },
+    { node: "vf2", t: 11.6, sym: "✕", c: "red" },
+    { node: "merge", t: 15.6, sym: "✓", c: "green" },
+  ];
+  const BAR = { t0: 9.25, dur: [1.05, 1.3, 1.15] };
+
+  // ------------------------------------------------------------------ build
+  function roundedPath(raw, r = 12) {
+    const pts = raw.filter((p, i) => i === 0 || p[0] !== raw[i - 1][0] || p[1] !== raw[i - 1][1]);
+    let d = `M${pts[0][0]},${pts[0][1]}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const [px, py] = pts[i - 1], [x, y] = pts[i], [nx, ny] = pts[i + 1];
+      const l1 = Math.hypot(x - px, y - py), l2 = Math.hypot(nx - x, ny - y);
+      const rr = Math.min(r, l1 / 2, l2 / 2);
+      const ax = x - ((x - px) / l1) * rr, ay = y - ((y - py) / l1) * rr;
+      const bx = x + ((nx - x) / l2) * rr, by = y + ((ny - y) / l2) * rr;
+      d += ` L${ax},${ay} Q${x},${y} ${bx},${by}`;
+    }
+    const last = pts[pts.length - 1];
+    return d + ` L${last[0]},${last[1]}`;
+  }
+
+  const zoneLabels = [];
+  for (const z of ZONES) {
+    const g = el("g", { class: "zone" }, $("zones"));
+    el("rect", { x: z.x, y: z.y, width: z.w, height: z.h, rx: 18 }, g);
+    zoneLabels.push([el("text", { x: z.x + 18, y: z.y + 28 }, g), z.label]);
+  }
+  const lanesLabel = el("text", { class: "lanes-label", x: 340, y: 330 }, $("zones"));
+
+  const edgeEls = {};
+  for (const e of EDGES) {
+    const p = el("path", { class: "edge", d: roundedPath(e.pts), "marker-end": "url(#arrow)" }, $("edges"));
+    p.style.setProperty("--c", C(e.c));
+    edgeEls[e.id] = p;
+  }
+
+  const nodeEls = {}, textEls = [], barEls = [];
+  for (const n of NODES) {
+    const g = el("g", { class: "node" + (n.chip ? " chip" : "") }, $("nodes"));
+    g.style.setProperty("--c", C(n.c));
+    el("rect", { class: "box", x: n.x, y: n.y, width: n.w, height: n.h, rx: 12 }, g);
+    if (!n.chip) el("rect", { class: "accent", x: n.x, y: n.y + 12, width: 5, height: n.h - 24, rx: 2.5 }, g);
+    const tx = n.chip ? n.x + n.w / 2 : n.x + 20;
+    const anchor = n.chip ? "middle" : "start";
+    const title = el("text", { class: "title", x: tx, y: n.chip ? n.y + n.h / 2 + 5 : n.y + 28, "text-anchor": anchor }, g);
+    textEls.push([title, n.t]);
+    if (n.s) textEls.push([el("text", { class: "subt", x: tx, y: n.y + 49, "text-anchor": anchor }, g), n.s]);
+    if (n.bar) {
+      el("rect", { class: "bar-bg", x: n.x + 20, y: n.y + n.h - 8, width: n.w - 40, height: 3, rx: 1.5 }, g);
+      barEls.push([el("rect", { class: "bar", x: n.x + 20, y: n.y + n.h - 8, width: 0, height: 3, rx: 1.5 }, g), n.w - 40]);
+    }
+    if (n.badge) {
+      const b = el("g", { class: "badge" }, g);
+      el("circle", { cx: n.x, cy: n.y, r: 15 }, b);
+      const bt = el("text", { x: n.x, y: n.y + 5, "text-anchor": "middle" }, b);
+      bt.textContent = n.badge;
+    }
+    nodeEls[n.id] = g;
+  }
+
+  const markEls = MARKS.map((m) => {
+    const n = N[m.node];
+    const g = el("g", { class: "mark", visibility: "hidden" }, $("marks"));
+    const circ = el("circle", { cx: n.x + n.w, cy: n.y, r: 15 }, g);
+    circ.style.fill = C(m.c);
+    const t = el("text", { x: n.x + n.w, y: n.y + 6, "text-anchor": "middle" }, g);
+    t.textContent = m.sym;
+    return g;
+  });
+
+  const tokenEls = TOKENS.map((tk) => {
+    const g = el("g", { class: "token", visibility: "hidden" }, $("tokens"));
+    const halo = el("circle", { class: "halo", r: 17 }, g);
+    const doc = el("rect", { class: "doc", x: -9, y: -11.5, width: 18, height: 23, rx: 3 }, g);
+    const l1 = el("line", { class: "ln", x1: -4.5, y1: -4, x2: 4.5, y2: -4 }, g);
+    const l2 = el("line", { class: "ln", x1: -4.5, y1: 1.5, x2: 4.5, y2: 1.5 }, g);
+    const l3 = el("line", { class: "ln", x1: -4.5, y1: 7, x2: 1.5, y2: 7 }, g);
+    halo.style.fill = C(tk.c);
+    doc.style.stroke = C(tk.c);
+    for (const l of [l1, l2, l3]) l.style.stroke = C(tk.c);
+    const path = edgeEls[tk.e];
+    return { g, path, len: path.getTotalLength() };
+  });
+
+  // dots
+  const dotEls = STEPS.map((s) => {
+    const b = document.createElement("button");
+    b.textContent = s.n;
+    b.setAttribute("aria-label", `Step ${s.n}`);
+    b.addEventListener("click", () => { t = s.t + 0.001; });
+    $("dots").appendChild(b);
+    return b;
+  });
+
+  // ------------------------------------------------------------------ text
+  function applyLang() {
+    document.documentElement.lang = lang;
+    $("subtitle").textContent = tr(["cloud planner → local coding agents, unattended",
+                                    "สมองวางแผนบนคลาวด์ → agent เขียนโค้ดในเครื่อง ไม่ต้องนั่งเฝ้า"]);
+    // Thai has no monospace face and breaks apart with letter-spacing.
+    const put = (node, text) => {
+      node.textContent = text;
+      const thai = /[฀-๿]/.test(text);
+      node.style.fontFamily = thai ? "var(--font)" : "";
+      node.style.letterSpacing = thai ? "0" : "";
+    };
+    for (const [node, label] of zoneLabels) put(node, tr(label));
+    put(lanesLabel, tr(["PARALLEL LANES · ≤ max_lanes", "เลนขนาน · ไม่เกิน max_lanes"]));
+    for (const [node, label] of textEls) put(node, tr(label));
+    $("lang").textContent = lang === "en" ? "ไทย" : "EN";
+    curStep = -1;
+  }
+
+  // ------------------------------------------------------------------ render
+  let t = 0, playing = true, speed = 1, curStep = -1, last = performance.now();
+  const ease = (x) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
+  const stepAt = (time) => STEPS.reduce((acc, s, i) => (time >= s.t ? i : acc), 0);
+
+  function setStep(i) {
+    curStep = i;
+    const s = STEPS[i];
+    const active = new Set(s.nodes);
+    for (const [id, g] of Object.entries(nodeEls)) {
+      g.classList.toggle("active", active.has(id));
+      g.classList.toggle("dim", !active.has(id));
+    }
+    for (const e of EDGES) edgeEls[e.id].classList.toggle("active", e.step === s.n);
+    $("capNum").textContent = s.n;
+    $("capNum").style.background = C(s.c);
+    $("capTitle").textContent = tr(s.title);
+    $("capDesc").innerHTML = tr(s.desc);
+    dotEls.forEach((b, j) => b.setAttribute("aria-pressed", String(j === i)));
+  }
+
+  function render() {
+    const i = stepAt(t);
+    if (i !== curStep) setStep(i);
+    TOKENS.forEach((tk, k) => {
+      const { g, path, len } = tokenEls[k];
+      const p = (t - tk.t) / tk.d;
+      if (p < 0 || p > 1) { g.setAttribute("visibility", "hidden"); return; }
+      const pt = path.getPointAtLength(len * ease(p));
+      g.setAttribute("visibility", "visible");
+      g.setAttribute("transform", `translate(${pt.x},${pt.y})`);
+    });
+    MARKS.forEach((m, k) => markEls[k].setAttribute("visibility", t >= m.t ? "visible" : "hidden"));
+    barEls.forEach(([bar, w], k) => {
+      const p = Math.max(0, Math.min(1, (t - BAR.t0) / BAR.dur[k]));
+      bar.setAttribute("width", (w * p).toFixed(1));
+    });
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    if (playing) {
+      t += dt * speed;
+      if (t >= TOTAL) t = 0;
+    }
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // ------------------------------------------------------------------ controls
+  const jump = (delta) => {
+    const i = Math.max(0, Math.min(STEPS.length - 1, stepAt(t) + delta));
+    t = STEPS[i].t + 0.001;
+  };
+  const togglePlay = () => {
+    playing = !playing;
+    $("play").textContent = playing ? "❚❚" : "▶";
+    $("play").setAttribute("aria-label", playing ? "Pause" : "Play");
+  };
+  $("prev").addEventListener("click", () => jump(-1));
+  $("next").addEventListener("click", () => jump(1));
+  $("play").addEventListener("click", togglePlay);
+  $("speed").addEventListener("click", () => {
+    speed = speed === 1 ? 0.5 : speed === 0.5 ? 1.5 : 1;
+    $("speed").textContent = `${speed}×`;
+  });
+  $("lang").addEventListener("click", () => { lang = lang === "en" ? "th" : "en"; applyLang(); });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.target.tagName === "BUTTON" && (ev.key === " " || ev.key === "Enter")) return;
+    if (ev.key === " ") { ev.preventDefault(); togglePlay(); }
+    if (ev.key === "ArrowRight") jump(1);
+    if (ev.key === "ArrowLeft") jump(-1);
+  });
+
+  const params = new URLSearchParams(location.search);
+  if (params.get("lang") === "th") lang = "th";
+  if (params.has("t")) { t = parseFloat(params.get("t")) || 0; }
+  if (params.has("paused")) togglePlay();
+  applyLang();
+  render();
+  requestAnimationFrame(frame);
+  window.__bridgeAnim = { seek: (s) => { t = s; render(); }, pause: () => { if (playing) togglePlay(); } };
+})();
+</script>
+</body>
+</html>
