@@ -532,3 +532,68 @@ def test_notify_webhook_posts_utf8(tmp_path):
     assert sent == 1
     assert got["body"].startswith("เสร็จ")
     assert got["title"].startswith("=?UTF-8?B?")  # Thai title RFC 2047 encoded
+
+
+# --------------------------------------------------------------------------- inner retry loop
+
+def _learner(tmp: Path) -> str:
+    """Worker that only fixes add() once its task file carries the failing test output."""
+    body = (
+        "import pathlib, sys\n"
+        "task = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+        "pathlib.Path('seen-%d.md' % len(list(pathlib.Path('..').glob('retry-*.md')))).write_text(task)\n"
+        "if 'Previous attempt failed' in task and 'assert' in task:\n"
+        "    # different length from the original so a same-second .pyc cannot look current\n"
+        "    pathlib.Path('app.py').write_text('def add(a, b):\\n    return a + b  # fixed\\n')\n"
+        "else:\n"
+        "    pathlib.Path('NOTES.md').write_text('first try, no fix')\n"
+    )
+    return _script(tmp, "learner.py", body) + " {task_file}"
+
+
+def test_verify_failure_is_fed_back_and_retried(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _learner(tmp_path), project_repo=str(repo), max_retries=2,
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add\n\nMake add pass.", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "done", run
+    assert run["attempts"] == 2 and run["verify_history"][0] != 0 and run["verify_history"][1] == 0
+    assert run["git"]["commit"]
+    assert "a + b" in _git_out(repo, "show", "bridge/fix-add:app.py")
+    outbox = Path(run["outbox"])
+    assert (outbox / "verify-attempt-1.log").exists()
+
+
+def test_retries_stop_at_the_limit(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _fixer(tmp_path, fix=False), project_repo=str(repo), max_retries=2,
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / "a.md").write_text("งาน A", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "verify-failed" and run["attempts"] == 3
+    assert "after 3 attempts" in run["error"] and "commit" not in run["git"]
+
+
+def test_no_retry_by_default(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _learner(tmp_path), project_repo=str(repo),
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / "a.md").write_text("งาน A", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "verify-failed" and run["attempts"] == 1
+
+
+def test_retry_prompt_redacts_secrets_and_cuts_long_logs(tmp_path):
+    task = tmp_path / "task.md"
+    task.write_text("# T\n\n## Goal\nfix it", encoding="utf-8")
+    log = tmp_path / "verify.log"
+    secret = "sk-" + "A" * 30
+    mail = "someone" + "@" + "corp" + ".example"
+    log.write_text("x" * 10000 + f"\ntoken {secret} user {mail}\n```\nFAILED test_x\n",
+                   encoding="utf-8")
+    text = coord.retry_prompt(task, log, 1)
+    assert text.startswith("# T") and "FAILED test_x" in text
+    assert secret not in text and mail not in text and "[redacted:api_key]" in text
+    assert "earlier output cut" in text and len(text) < 7000
+    assert text.count("```") == 2  # the log cannot close our fence early

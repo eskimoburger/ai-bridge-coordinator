@@ -56,6 +56,9 @@ commit_on_done: true
 # ด่านตรวจผลจริง 0 โทเค็น: รันใน worktree หลังตัวทำเสร็จ ต้อง exit 0 จึงนับว่า done
 # verify_command: python -m pytest -q
 verify_minutes: 10
+# ลูปในอัตโนมัติ: ถ้า verify ไม่ผ่าน ส่ง error (ท้าย verify.log, ปิดบังค่าที่ดูเหมือนความลับแล้ว)
+# กลับให้ตัวทำแก้ต่อ สูงสุดกี่รอบ (0 = ไม่ลองซ้ำ) แต่ละรอบใช้เวลาได้ถึง round_minutes
+max_retries: 2
 
 # คำสั่งรันงาน — ตัวแปรที่ใช้ได้ (ถูก quote ให้อัตโนมัติ ไม่ต้องใส่เครื่องหมายคำพูดเอง):
 #   {task_file} {outbox_dir} {work_dir} {repo_dir} {task_id} {model}

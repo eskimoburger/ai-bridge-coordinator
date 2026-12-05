@@ -211,6 +211,9 @@ model: opencode/deepseek-v4.1-flash-free
 - ตัวทำรันใน worktree นั้น (`{repo_dir}`) — ไม่ต้องใส่ `-w` ให้ OpenCode
 - เสร็จแล้วระบบเขียน `outbox/<run-id>/changes.patch` (รวมไฟล์ใหม่ ไม่รวม `__pycache__`
   / `node_modules`) และ `git-status.txt` แล้วรัน `verify_command` ใน worktree
+- ถ้า verify ไม่ผ่านและตั้ง `max_retries` ไว้ (เช่น `2`) ระบบส่งท้าย `verify.log` กลับให้ตัวทำแก้งานเดิมต่อ
+  ใน worktree เดิม วนจนผ่านหรือครบจำนวนรอบ (log รอบที่ไม่ผ่านเก็บเป็น `verify-attempt-<n>.log`
+  ค่าที่ดูเหมือนความลับในบันทึกถูกปิดบังก่อนส่ง) ค่าเริ่มต้นคือ `0` ไม่ลองซ้ำ
 - งานที่ผ่าน (`done`) ถูก commit ลง branch `bridge/<run-id>` ให้อัตโนมัติ (commit ในเครื่อง
   ไม่ push ตัวทำยังห้าม commit เอง) ปิดได้ด้วย `commit_on_done: false`
 - ระบบไม่ลบ worktree หรือ branch เอง จนกว่าคุณสั่งตรวจรับ:
@@ -331,6 +334,7 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
 | `branch_prefix` | คำนำหน้าชื่อ branch ของแต่ละงาน | `bridge/` |
 | `verify_command` | (ไม่บังคับ) คำสั่งตรวจผลใน worktree ต้อง exit 0 จึงนับว่า done | `python -m pytest -q` |
 | `verify_minutes` | เวลาสูงสุดของ `verify_command` | `10` |
+| `max_retries` | verify ไม่ผ่านแล้วส่ง error กลับให้ตัวทำแก้ต่อได้กี่รอบ (`0` = ไม่ลองซ้ำ) | `2` |
 | `worker_command` | คำสั่งรันงาน (`{task_file}`, `{outbox_dir}`, `{work_dir}`, `{repo_dir}`, `{task_id}`, `{model}` — quote ให้อัตโนมัติ) | ปรับตามเครื่อง |
 | `model` | ชื่อโมเดลฟรีที่ใช้เป็นตัวทำ (ส่งผ่าน `{model}`) | ใส่รุ่นที่คุณมีสิทธิ์ |
 | `notify_channel` | แจ้งเตือนเมื่อจบงาน: `none` / `mac` / `webhook` (คั่นด้วย `,`) | `mac` |
