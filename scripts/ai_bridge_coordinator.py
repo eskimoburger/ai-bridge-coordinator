@@ -1,21 +1,25 @@
 """AI-Bridge Coordinator.
 
-Bridges an Obsidian note workflow with a government (AiPASS) free-AI inbox:
+Bridges an Obsidian / synced-folder note workflow with a cloud "planner" AI
+(e.g. AiPASS) and a local coding "worker" (e.g. OpenCode):
 
-1. scan ``inbox/`` for new ``*.md`` task files;
-2. reject anything that looks like a secret **or** a destructive/prompt-injection
-   instruction (regex guard shared with ``scan_secrets.py``);
+1. watch ``inbox/`` for new ``*.md`` task files (files still being synced are
+   skipped until they are ``min_age_seconds`` old);
+2. reject anything that looks like a secret **or** a destructive instruction
+   (regex heuristics shared with ``scan_secrets.py`` — a tripwire, not a
+   sandbox);
 3. route tasks that need a human login / password / CAPTCHA to ``auth-queue/``
    (``HUMAN_AUTH_ONLY``); everything else is dispatched immediately;
-4. run the clean tasks through ``worker_command`` in parallel lanes that
-   auto-scale with the RAM actually available (up to 8), each in its own work
-   folder so lanes never overwrite each other;
-5. verify every result has real evidence (a 0-token file check, no model call)
-   before copying it to ``outbox/`` and moving the task to ``done/``.
+4. claim each clean task into its own ``working/<run-id>/`` folder and, when
+   ``project_repo`` is set, its own ``git worktree`` on a fresh branch, then run
+   ``worker_command`` in parallel lanes (auto-scaled by free RAM, capped by
+   ``max_lanes``). A lane that exceeds ``round_minutes`` is killed together with
+   every child process it started;
+5. require real evidence (files in the lane outbox and/or a non-empty git diff)
+   and, when ``verify_command`` is set, a passing verification run (e.g.
+   ``pytest``) before the task is marked done — a 0-token check, no model call.
 
-This is a clean, dependency-free reference implementation. It never talks to a
-real Google Drive account and contains no credentials; every identifier below is
-a placeholder you replace in your own ``config.yaml``.
+Standard library only. No credentials, no network calls of its own.
 
 CLI:
     python ai_bridge_coordinator.py --selftest
@@ -27,15 +31,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from secret_rules import find_dangerous, find_secrets, needs_human_auth
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from secret_rules import find_dangerous, find_secrets, needs_human_auth  # noqa: E402
 
 HERE = Path(__file__).resolve()
 REPO_ROOT = HERE.parents[1]
@@ -43,6 +53,7 @@ DEFAULT_CONFIG = REPO_ROOT / "config.yaml"
 
 MAX_LANES = 8
 RAM_PER_LANE_MB = 512
+KILL_GRACE_SECONDS = 5
 DEFAULT_DIRS = (
     ("inbox_dir", "inbox"),
     ("working_dir", "working"),
@@ -50,30 +61,77 @@ DEFAULT_DIRS = (
     ("outbox_dir", "outbox"),
     ("done_dir", "done"),
 )
+IS_WINDOWS = os.name == "nt"
+# Build/cache junk that should never count as evidence even without a .gitignore.
+EVIDENCE_EXCLUDES = (
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/.pytest_cache/**",
+    ":(exclude,glob)**/.DS_Store",
+    ":(exclude,glob)**/node_modules/**",
+)
+
+# Serialises ``git worktree add`` (git takes repo-wide locks) and run-id claims.
+_GIT_LOCK = threading.Lock()
+_CLAIM_LOCK = threading.Lock()
+
+# Live worker processes, so Ctrl-C / SIGTERM can kill every lane's process group
+# (they run in their own sessions and would not get the terminal's SIGINT).
+_LIVE: set = set()
+_LIVE_LOCK = threading.Lock()
+_STOPPING = threading.Event()
+
+
+class Interrupted(Exception):
+    """Raised inside a lane when the coordinator is shutting down."""
+
+
+# --------------------------------------------------------------------------- config
+
+def _strip_comment(value: str) -> str:
+    """Drop a trailing ``# comment`` that is outside quotes and after whitespace."""
+    quote = ""
+    for i, ch in enumerate(value):
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or value[i - 1].isspace()):
+            return value[:i]
+    return value
 
 
 def _parse_scalar(raw: str):
     raw = raw.strip()
     if raw.lower() in ("true", "false"):
         return raw.lower() == "true"
-    if raw.isdigit():
+    if re.fullmatch(r"-?\d+", raw):
         return int(raw)
-    return raw.strip("\"'")
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        inner = raw[1:-1]
+        return inner.replace('\\"', '"') if raw[0] == '"' else inner
+    return raw
 
 
 def load_config(path: Path) -> dict:
-    """Parse a flat ``key: value`` YAML subset (comments allowed)."""
+    """Parse a flat ``key: value`` YAML subset (full-line and inline comments)."""
     cfg: dict = {}
     for line in Path(path).read_text(encoding="utf-8").splitlines():
-        if line.lstrip().startswith("#"):
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if "#" in line:
-            line = line.split("#", 1)[0]
         if ":" not in line:
             continue
         key, _, value = line.partition(":")
-        cfg[key.strip()] = _parse_scalar(value)
+        cfg[key.strip()] = _parse_scalar(_strip_comment(value))
     return cfg
+
+
+def _int(cfg: dict, key: str, default: int) -> int:
+    try:
+        return int(cfg.get(key, default))
+    except (TypeError, ValueError):
+        return default
 
 
 def _root(cfg: dict) -> Path:
@@ -84,7 +142,18 @@ def _root(cfg: dict) -> Path:
 
 
 def _dir(cfg: dict, key: str, default: str) -> Path:
-    return _root(cfg) / str(cfg.get(key, default))
+    """Sub-folder of ``bridge_root``; an absolute (or ``~``) value lives elsewhere."""
+    return _root(cfg) / Path(str(cfg.get(key, default))).expanduser()
+
+
+def _project_repo(cfg: dict) -> Path | None:
+    raw = cfg.get("project_repo")
+    if not raw:
+        return None
+    path = Path(str(raw)).expanduser()
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    return path.resolve()
 
 
 def ensure_tree(cfg: dict) -> list[str]:
@@ -122,30 +191,54 @@ def ensure_bridge_link(cfg: dict) -> list[str]:
     return notes
 
 
+# --------------------------------------------------------------------------- lanes
+
+def _macos_available_ram_mb() -> int:
+    """free + inactive + speculative pages from ``vm_stat`` (reclaimable memory)."""
+    out = subprocess.run(
+        ["vm_stat"], capture_output=True, text=True, timeout=5, check=True
+    ).stdout
+    page = re.search(r"page size of (\d+) bytes", out)
+    page_size = int(page.group(1)) if page else 4096
+    pages = 0
+    for label in ("Pages free", "Pages inactive", "Pages speculative"):
+        match = re.search(rf"^{label}:\s+(\d+)", out, re.MULTILINE)
+        if match:
+            pages += int(match.group(1))
+    return pages * page_size // (1024 * 1024)
+
+
 def available_ram_mb() -> int:
     """Return currently available physical RAM in MB (0 when unknown)."""
-    try:  # Windows
-        import ctypes
+    if IS_WINDOWS:
+        try:
+            import ctypes
 
-        class _MemoryStatusEx(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
 
-        stat = _MemoryStatusEx()
-        stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-            return int(stat.ullAvailPhys // (1024 * 1024))
-    except (AttributeError, OSError, ValueError):
-        pass
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return int(stat.ullAvailPhys // (1024 * 1024))
+        except (AttributeError, OSError, ValueError):
+            return 0
+        return 0
+    if sys.platform == "darwin":
+        try:
+            return _macos_available_ram_mb()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return 0
     try:  # Linux
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             if line.startswith("MemAvailable:"):
@@ -158,22 +251,20 @@ def available_ram_mb() -> int:
 def effective_parallel(cfg: dict) -> tuple[int, int]:
     """Return ``(lanes, available_ram_mb)``.
 
-    Start from ``max_parallel`` and expand automatically, capped at 8 lanes, so a
-    machine with plenty of free RAM runs 6–8 lanes and a small one stays low.
+    Start from ``max_parallel`` and expand with free RAM, capped by ``max_lanes``
+    (default 8). Set ``max_lanes`` equal to ``max_parallel`` to disable scaling —
+    useful when the real limit is the model's rate limit, not RAM.
     """
-    try:
-        base = max(1, int(cfg.get("max_parallel", 2) or 2))
-    except (TypeError, ValueError):
-        base = 2
-    try:
-        budget = max(64, int(cfg.get("ram_per_lane_mb", RAM_PER_LANE_MB) or RAM_PER_LANE_MB))
-    except (TypeError, ValueError):
-        budget = RAM_PER_LANE_MB
+    base = max(1, _int(cfg, "max_parallel", 2) or 2)
+    cap = max(1, min(MAX_LANES, _int(cfg, "max_lanes", MAX_LANES) or MAX_LANES))
+    budget = max(64, _int(cfg, "ram_per_lane_mb", RAM_PER_LANE_MB) or RAM_PER_LANE_MB)
     ram = available_ram_mb()
     ram_lanes = (ram // budget) if ram else base
-    lanes = min(MAX_LANES, max(1, max(base, int(ram_lanes))))
+    lanes = min(cap, max(1, base, int(ram_lanes)))
     return lanes, ram
 
+
+# --------------------------------------------------------------------------- helpers
 
 def _unique(path: Path) -> Path:
     if not path.exists():
@@ -187,96 +278,184 @@ def _unique(path: Path) -> Path:
 
 
 def _move_to(src: Path, dest_dir: Path, name: str) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
     dest = _unique(dest_dir / name)
     shutil.move(str(src), str(dest))
     return dest
 
 
-def build_command(cfg: dict, task_file: Path, work_dir: Path, outbox_dir: Path) -> str:
+def _copy_to(src: Path, dest_dir: Path, name: str) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = _unique(dest_dir / name)
+    shutil.copy2(str(src), str(dest))
+    return dest
+
+
+def task_slug(stem: str) -> str:
+    """Filesystem-safe id that keeps Thai letters but drops shell metacharacters."""
+    slug = re.sub(r"[^\w฀-๿.-]+", "-", stem).strip(".-")
+    return slug[:80] or "task"
+
+
+def _ascii_slug(text: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip(".-")
+    return slug[:60] or "task"
+
+
+def _quote(value: str) -> str:
+    return subprocess.list2cmdline([value]) if IS_WINDOWS else shlex.quote(value)
+
+
+def build_command(cfg: dict, values: dict) -> str:
+    """Fill ``{placeholder}`` tokens; every value is shell-quoted."""
     cmd = str(cfg.get("worker_command", "")).strip()
+    return fill_placeholders(cmd, values)
+
+
+def fill_placeholders(cmd: str, values: dict) -> str:
     if not cmd:
         return ""
-    return (
-        cmd.replace("{task_file}", f'"{task_file}"')
-        .replace("{outbox_dir}", f'"{outbox_dir}"')
-        .replace("{work_dir}", f'"{work_dir}"')
-        .replace("{model}", str(cfg.get("model", "")))
-    )
+    for key, value in values.items():
+        cmd = cmd.replace("{" + key + "}", _quote(str(value)))
+    return cmd
 
 
-def _has_evidence(outbox_dir: Path) -> list[str]:
-    return sorted(p.name for p in outbox_dir.rglob("*") if p.is_file())
+def run_shell(cmd: str, cwd: Path, timeout: int | None, log_path: Path, env: dict) -> tuple[int, bool]:
+    """Run ``cmd`` with output streamed to ``log_path``.
 
-
-def _run_worker(task: Path, cfg: dict, work_root: Path, outbox_root: Path) -> dict:
-    task_id = task.stem
-    work_dir = work_root / task_id
-    work_dir.mkdir(parents=True, exist_ok=True)
-    work_task = work_dir / "task.md"
-    shutil.copy2(task, work_task)
-    work_outbox = work_dir / "outbox"
-    work_outbox.mkdir(parents=True, exist_ok=True)
-
-    cmd = build_command(cfg, work_task, work_dir, work_outbox)
-    result = {"task": task.name, "task_id": task_id, "command": cmd, "status": "failed"}
-    if not cmd:
-        result["error"] = "worker_command is empty"
-        _move_to(task, _dir(cfg, "done_dir", "done"), f"{task_id}.failed.md")
-        return result
-    if find_dangerous(cmd):
-        result["error"] = "worker_command contains a destructive instruction"
-        _write_result(work_dir, result)
-        _move_to(task, _dir(cfg, "done_dir", "done"), f"{task_id}.rejected.md")
-        return result
-
-    try:
-        round_min = int(cfg.get("round_minutes", 0) or 0)
-    except (TypeError, ValueError):
-        round_min = 0
-    timeout = round_min * 60 if round_min > 0 else None
-    kwargs = {
-        "shell": True,
-        "cwd": str(work_dir),
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-    started = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, **kwargs)
-        rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        rc, stdout, stderr = -9, exc.stdout or "", f"timeout after {timeout}s"
-    except OSError as exc:
-        rc, stdout, stderr = -1, "", f"OSError: {exc}"
-    result["seconds"] = round(time.monotonic() - started, 3)
-    result["returncode"] = rc
-    (work_dir / "run.log").write_text(
-        f"$ {cmd}\n\n[stdout]\n{stdout}\n\n[stderr]\n{stderr}\n", encoding="utf-8"
-    )
-
-    evidence = _has_evidence(work_outbox)
-    result["evidence"] = evidence
-    if rc == 0 and evidence:
-        mirror = outbox_root / task_id
-        mirror.mkdir(parents=True, exist_ok=True)
-        for item in work_outbox.rglob("*"):
-            if item.is_file():
-                target = mirror / item.relative_to(work_outbox)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(item, target)
-        result["status"] = "done"
-        _move_to(task, _dir(cfg, "done_dir", "done"), f"{task_id}.done.md")
+    Returns ``(returncode, timed_out)``. On timeout the whole process group is
+    killed, so agent CLIs started by the shell do not keep running as orphans.
+    stdin is closed so a worker can never block waiting for input.
+    """
+    kwargs: dict = {"shell": True, "cwd": str(cwd), "env": env, "stdin": subprocess.DEVNULL}
+    if IS_WINDOWS:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
     else:
-        result["error"] = "no evidence produced" if not evidence else f"exit code {rc}"
-        _move_to(task, _dir(cfg, "done_dir", "done"), f"{task_id}.no-evidence.md")
-    _write_result(work_dir, result)
-    return result
+        kwargs["start_new_session"] = True
+    with open(log_path, "a", encoding="utf-8", errors="replace") as log:
+        log.write(f"$ {cmd}\n\n")
+        log.flush()
+        with _LIVE_LOCK:
+            if _STOPPING.is_set():
+                raise Interrupted("coordinator is stopping")
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+            _LIVE.add(proc)
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            log.write(f"\n[coordinator] killed after {timeout}s timeout\n")
+            return -9, True
+        finally:
+            with _LIVE_LOCK:
+                _LIVE.discard(proc)
+        if _STOPPING.is_set():
+            log.write("\n[coordinator] interrupted\n")
+            raise Interrupted("coordinator is stopping")
+        return rc, False
+
+
+def stop_all_workers() -> int:
+    """Kill every live lane's process group (used on Ctrl-C / SIGTERM)."""
+    _STOPPING.set()
+    with _LIVE_LOCK:
+        procs = list(_LIVE)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_tree(proc)
+    return len(procs)
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if IS_WINDOWS:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True
+        )
+        proc.wait()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+# --------------------------------------------------------------------------- git
+
+def _git(args: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+
+
+def _branch_exists(repo: Path, branch: str) -> bool:
+    return _git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], repo).returncode == 0
+
+
+def create_worktree(cfg: dict, repo: Path, run_id: str, dest: Path) -> dict:
+    """``git worktree add -b <branch> <dest> <base>``; never removes anything."""
+    base_ref = str(cfg.get("worktree_base", "HEAD") or "HEAD")
+    prefix = str(cfg.get("branch_prefix", "bridge/") or "bridge/")
+    with _GIT_LOCK:
+        base = _git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], repo)
+        if base.returncode != 0:
+            raise RuntimeError(f"worktree_base {base_ref!r} not found: {base.stderr.strip()}")
+        base_sha = base.stdout.strip()
+        branch = f"{prefix}{_ascii_slug(run_id)}"
+        n = 1
+        while _branch_exists(repo, branch):
+            branch = f"{prefix}{_ascii_slug(run_id)}-{n}"
+            n += 1
+        added = _git(["worktree", "add", "-b", branch, str(dest), base_sha], repo)
+        if added.returncode != 0:
+            raise RuntimeError(f"git worktree add failed: {added.stderr.strip()}")
+    return {"branch": branch, "base": base_sha, "path": str(dest)}
+
+
+def collect_git_evidence(worktree: Path, base_sha: str, outbox: Path, scratch: Path) -> dict:
+    """Write ``changes.patch`` / ``git-status.txt`` to the outbox when anything changed.
+
+    Untracked files are included by staging into a throwaway index file, so the
+    worktree's real index is left exactly as the worker left it.
+    """
+    status = _git(["status", "--porcelain"], worktree).stdout
+    commits = _git(["rev-list", "--count", f"{base_sha}..HEAD"], worktree).stdout.strip()
+    tmp_index = scratch / "evidence.index"
+    env = dict(os.environ, GIT_INDEX_FILE=str(tmp_index))
+    _git(["read-tree", "HEAD"], worktree, env)
+    _git(["add", "-A", "--", ".", *EVIDENCE_EXCLUDES], worktree, env)
+    patch = _git(["diff", "--cached", "--binary", base_sha], worktree, env).stdout
+    stat = _git(["diff", "--cached", "--stat", base_sha], worktree, env).stdout
+    if tmp_index.exists():
+        tmp_index.unlink()
+    info = {"commits": int(commits or 0), "changed": bool(patch.strip())}
+    if patch.strip():
+        (outbox / "changes.patch").write_text(patch, encoding="utf-8")
+        (outbox / "git-status.txt").write_text(
+            f"commits since base: {info['commits']}\n\n{status}\n{stat}", encoding="utf-8"
+        )
+    return info
+
+
+# --------------------------------------------------------------------------- one lane
+
+def _files_in(folder: Path) -> list[str]:
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
 
 
 def _write_result(work_dir: Path, result: dict) -> None:
@@ -285,70 +464,245 @@ def _write_result(work_dir: Path, result: dict) -> None:
     )
 
 
-def scan_once(cfg: dict) -> dict:
-    """One bridge cycle. Returns a summary dict for logging/testing."""
-    ensure_tree(cfg)
-    ensure_bridge_link(cfg)
+def claim_task(task: Path, work_root: Path) -> tuple[str, Path]:
+    """Move an inbox task into a fresh ``working/<run-id>/task.md`` (atomic claim)."""
+    with _CLAIM_LOCK:
+        work_dir = _unique(work_root / task_slug(task.stem))
+        work_dir.mkdir(parents=True)
+        shutil.move(str(task), str(work_dir / "task.md"))
+    (work_dir / "source.txt").write_text(task.name + "\n", encoding="utf-8")
+    return work_dir.name, work_dir
+
+
+def run_task(task_name: str, run_id: str, work_dir: Path, cfg: dict) -> dict:
+    """Run one claimed task end to end. Never raises; failures become a status."""
+    result: dict = {"task": task_name, "task_id": run_id, "status": "failed"}
+    try:
+        _run_task(result, work_dir, cfg)
+    except Interrupted:
+        result["status"] = "interrupted"
+        result["error"] = "coordinator stopped (Ctrl-C / SIGTERM); task not re-queued"
+    except Exception as exc:  # keep the dispatcher alive no matter what
+        result["status"] = "error"
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    _write_result(work_dir, result)
+    done = _dir(cfg, "done_dir", "done")
+    stem = Path(task_name).stem
+    _copy_to(work_dir / "task.md", done, f"{stem}.{result['status']}.md")
+    outbox = work_dir / "outbox"
+    if outbox.is_dir() and _files_in(outbox):
+        mirror = _unique(_dir(cfg, "outbox_dir", "outbox") / run_id)
+        shutil.copytree(str(outbox), str(mirror))
+        shutil.copy2(str(work_dir / "result.json"), str(mirror / "result.json"))
+        result["outbox"] = str(mirror)
+    return result
+
+
+def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
+    run_id = result["task_id"]
+    task_file = work_dir / "task.md"
+    outbox = work_dir / "outbox"
+    outbox.mkdir(exist_ok=True)
+
+    raw_cmd = str(cfg.get("worker_command", "")).strip()
+    if not raw_cmd:
+        result["error"] = "worker_command is empty"
+        return
+    if find_dangerous(raw_cmd):
+        result["status"] = "rejected"
+        result["error"] = "worker_command contains a destructive instruction"
+        return
+
+    repo = _project_repo(cfg)
+    cwd = work_dir
+    worktree: dict | None = None
+    if repo is not None:
+        worktree = create_worktree(cfg, repo, run_id, work_dir / "repo")
+        result["branch"] = worktree["branch"]
+        result["base"] = worktree["base"][:12]
+        cwd = Path(worktree["path"])
+
+    values = {
+        "task_file": task_file,
+        "outbox_dir": outbox,
+        "work_dir": work_dir,
+        "repo_dir": cwd,
+        "task_id": run_id,
+        "model": cfg.get("model", ""),
+    }
+    env = dict(os.environ)
+    env.update({f"BRIDGE_{k.upper()}": str(v) for k, v in values.items()})
+    cmd = fill_placeholders(raw_cmd, values)
+    result["command"] = cmd
+
+    timeout = _int(cfg, "round_seconds", 0) or _int(cfg, "round_minutes", 0) * 60 or None
+    started = time.monotonic()
+    rc, timed_out = run_shell(cmd, cwd, timeout, work_dir / "run.log", env)
+    result["seconds"] = round(time.monotonic() - started, 3)
+    result["returncode"] = rc
+
+    if worktree is not None:
+        result["git"] = collect_git_evidence(cwd, worktree["base"], outbox, work_dir)
+    evidence = _files_in(outbox)
+    result["evidence"] = evidence
+
+    if timed_out:
+        result["status"] = "timeout"
+        result["error"] = f"killed after {timeout}s"
+        return
+    if rc != 0:
+        result["error"] = f"exit code {rc}"
+        return
+    if not evidence:
+        result["status"] = "no-evidence"
+        result["error"] = "worker produced no outbox files and no repo changes"
+        return
+
+    verify = str(cfg.get("verify_command", "") or "").strip()
+    if verify:
+        vcmd = fill_placeholders(verify, values)
+        vtimeout = _int(cfg, "verify_minutes", 10) * 60 or None
+        vrc, vtimed_out = run_shell(vcmd, cwd, vtimeout, outbox / "verify.log", env)
+        result["verify"] = {"command": vcmd, "returncode": vrc, "timed_out": vtimed_out}
+        if vrc != 0:
+            result["status"] = "verify-failed"
+            result["error"] = "verify_command did not pass"
+            return
+    result["status"] = "done"
+
+
+# --------------------------------------------------------------------------- dispatcher
+
+def _is_settled(path: Path, min_age: int) -> bool:
+    if min_age <= 0:
+        return True
+    try:
+        return time.time() - path.stat().st_mtime >= min_age
+    except OSError:
+        return False
+
+
+def _human_auth(cfg: dict, text: str) -> bool:
+    mode = str(cfg.get("human_auth", "keywords") or "keywords").lower()
+    if mode == "off":
+        return False
+    if mode == "marker":
+        return "HUMAN_AUTH_ONLY" in text
+    return needs_human_auth(text)
+
+
+def intake(cfg: dict, rejected: list, auth_required: list) -> list[Path]:
+    """Screen every settled inbox task; return the clean ones (left in place)."""
     inbox = _dir(cfg, "inbox_dir", "inbox")
     approve = _dir(cfg, "approve_dir", "auth-queue")
     done = _dir(cfg, "done_dir", "done")
+    min_age = _int(cfg, "min_age_seconds", 0)
+    clean: list[Path] = []
+    for task in sorted(inbox.glob("*.md")):
+        if task.name.startswith((".", "~")) or ".sync-conflict" in task.name:
+            continue
+        if not _is_settled(task, min_age):
+            continue
+        try:  # a synced folder can rename/remove files under us
+            text = task.read_text(encoding="utf-8", errors="replace")
+            secrets = find_secrets(task.name + "\n" + text)
+            danger = find_dangerous(task.name + "\n" + text)
+            if secrets or danger:
+                reasons = sorted({label for label, _ in secrets} | {label for label, _ in danger})
+                _move_to(task, done, f"{task.stem}.rejected.md")
+                rejected.append({"task": task.name, "reasons": reasons})
+            elif _human_auth(cfg, text):
+                _move_to(task, approve, task.name)
+                auth_required.append({"task": task.name, "reason": "human_auth_only"})
+            elif bool(cfg.get("approve_required", False)):
+                _move_to(task, approve, task.name)
+                auth_required.append({"task": task.name, "reason": "approve_required"})
+            else:
+                clean.append(task)
+        except OSError:
+            continue
+    return clean
+
+
+def stale_lanes(cfg: dict) -> list[str]:
+    """Lane folders with no ``result.json``: left by a crash or ``kill -9``."""
     work_root = _dir(cfg, "working_dir", "working")
-    outbox_root = _dir(cfg, "outbox_dir", "outbox")
+    if not work_root.is_dir():
+        return []
+    return sorted(
+        d.name for d in work_root.iterdir()
+        if d.is_dir() and (d / "task.md").exists() and not (d / "result.json").exists()
+    )
+
+
+def scan_once(cfg: dict) -> dict:
+    """Dispatch until the inbox is empty and every lane is idle.
+
+    New tasks that land while lanes are busy are picked up as soon as a lane
+    frees. After ``max_wall_minutes`` no new task is started; unstarted tasks
+    stay in the inbox for the next run.
+    """
+    ensure_tree(cfg)
+    ensure_bridge_link(cfg)
+    stale = stale_lanes(cfg)
+    work_root = _dir(cfg, "working_dir", "working")
     lanes, ram = effective_parallel(cfg)
+    wall_min = _int(cfg, "max_wall_minutes", 0)
+    deadline = time.monotonic() + wall_min * 60 if wall_min > 0 else None
 
     rejected: list[dict] = []
     auth_required: list[dict] = []
-    clean: list[Path] = []
-
-    for task in sorted(inbox.glob("*.md")):
-        text = task.read_text(encoding="utf-8", errors="replace")
-        secrets = find_secrets(text)
-        danger = find_dangerous(text)
-        if secrets or danger:
-            reasons = sorted({label for label, _ in secrets} | {label for label, _ in danger})
-            _move_to(task, done, f"{task.stem}.rejected.md")
-            rejected.append({"task": task.name, "reasons": reasons})
-        elif needs_human_auth(text):
-            _move_to(task, approve, task.name)
-            auth_required.append({"task": task.name, "reason": "human_auth_only"})
-        else:
-            clean.append(task)
-
-    if bool(cfg.get("approve_required", False)):
-        for task in clean:
-            _move_to(task, approve, task.name)
-            auth_required.append({"task": task.name, "reason": "approve_required"})
-        clean = []
-
-    try:
-        wall_min = int(cfg.get("max_wall_minutes", 0) or 0)
-    except (TypeError, ValueError):
-        wall_min = 0
-    deadline = time.monotonic() + wall_min * 60 if wall_min > 0 else None
-
     runs: list[dict] = []
+    running: dict = {}
+    _STOPPING.clear()
     with ThreadPoolExecutor(max_workers=lanes) as pool:
-        futures = {}
-        for task in clean:
-            if deadline is not None and time.monotonic() >= deadline:
-                _move_to(task, done, f"{task.stem}.skipped.md")
-                runs.append({"task": task.name, "status": "skipped_wall_time"})
-                continue
-            futures[pool.submit(_run_worker, task, cfg, work_root, outbox_root)] = task
-        for future in as_completed(futures):
-            runs.append(future.result())
+        try:
+            while True:
+                accepting = deadline is None or time.monotonic() < deadline
+                free = lanes - len(running)
+                if accepting and free > 0:
+                    for task in intake(cfg, rejected, auth_required)[:free]:
+                        try:
+                            run_id, work_dir = claim_task(task, work_root)
+                        except OSError:  # vanished between intake and claim
+                            continue
+                        future = pool.submit(run_task, task.name, run_id, work_dir, cfg)
+                        running[future] = task.name
+                if not running:
+                    break
+                finished, _ = wait(list(running), timeout=5, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    running.pop(future)
+                    runs.append(future.result())
+        except KeyboardInterrupt:
+            killed = stop_all_workers()
+            print(f"[coordinator] stopping: killed {killed} running lane(s)", file=sys.stderr)
+            for future in list(running):  # lanes return fast once their process is gone
+                runs.append(future.result())
+                running.pop(future)
 
+    deferred = sorted(p.name for p in _dir(cfg, "inbox_dir", "inbox").glob("*.md"))
     summary = {
-        "accepted": [r["task"] for r in runs if r.get("status") == "done"],
+        "accepted": sorted(r["task"] for r in runs if r.get("status") == "done"),
         "rejected": rejected,
         "auth_required": auth_required,
         "runs": runs,
+        "deferred": deferred,
+        "stale": stale,
         "lanes": lanes,
         "available_ram_mb": ram,
     }
+    if runs or rejected or auth_required:
+        with open(_root(cfg) / "bridge.log.jsonl", "a", encoding="utf-8") as log:
+            log.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **summary},
+                                 ensure_ascii=False) + "\n")
     print(json.dumps(summary, ensure_ascii=False))
+    if _STOPPING.is_set():
+        raise KeyboardInterrupt
     return summary
 
+
+# --------------------------------------------------------------------------- selftest
 
 def _write_selftest_worker(tmp: Path) -> Path:
     worker = tmp / "worker.py"
@@ -371,12 +725,7 @@ def selftest() -> None:
         worker = _write_selftest_worker(tmp_path)
         cfg = {
             "bridge_root": tmp,
-            "inbox_dir": "inbox",
-            "working_dir": "working",
-            "approve_dir": "auth-queue",
-            "outbox_dir": "outbox",
-            "done_dir": "done",
-            "worker_command": f'"{sys.executable}" "{worker}" {{task_file}} {{outbox_dir}}',
+            "worker_command": f"{_quote(sys.executable)} {_quote(str(worker))} {{task_file}} {{outbox_dir}}",
             "model": "selftest-model",
             "max_parallel": 2,
             "round_minutes": 1,
@@ -429,16 +778,35 @@ def main() -> int:
         print(f"config not found: {cfg_path} (copy config.example.yaml -> config.yaml)")
         return 2
     cfg = load_config(cfg_path)
-    print(f"bridge_root = {cfg.get('bridge_root', './AI-Bridge')}")
+    print(f"bridge_root = {_root(cfg)}")
+    repo = _project_repo(cfg)
+    if repo is not None and (
+        not repo.is_dir() or _git(["rev-parse", "--git-dir"], repo).returncode != 0
+    ):
+        print(f"project_repo is not a git repository: {repo}")
+        return 2
+    stale = stale_lanes(cfg)
+    if stale:
+        print(f"warning: {len(stale)} lane(s) in working/ never finished "
+              f"(crash or kill -9), not re-queued: {', '.join(stale)}", file=sys.stderr)
 
-    if args.once:
-        scan_once(cfg)
-        return 0
+    def _on_sigterm(signum, frame):
+        raise KeyboardInterrupt
 
-    interval = int(cfg.get("poll_seconds", 20))
-    while True:
-        scan_once(cfg)
-        time.sleep(interval)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        if args.once:
+            scan_once(cfg)
+            return 0
+        interval = max(1, _int(cfg, "poll_seconds", 20))
+        while True:
+            scan_once(cfg)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        stop_all_workers()
+        print("[coordinator] stopped", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

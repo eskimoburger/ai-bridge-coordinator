@@ -1,8 +1,9 @@
 # AI-Bridge Coordinator
 
-สะพานเชื่อมระหว่าง **โน้ต Obsidian** กับ **AI ฟรีของภาครัฐ (AiPASS)** และสั่งงาน
-ตัวทำ (builder) บนคอมพิวเตอร์ของคุณแบบอัตโนมัติ — ตั้งแต่จดโน้ต ดึงสถานะ
-คัดกรองความลับ จ่ายงานเข้ารันทันที รันขนานสูงสุด 6–8 เลน ไปจนถึงเก็บผลกลับ
+สะพานเชื่อมระหว่าง **โน้ต Obsidian / โฟลเดอร์ที่ซิงก์** กับ **AI ฟรีของภาครัฐ (AiPASS)**
+และสั่งงานตัวทำ (builder เช่น OpenCode) บนคอมพิวเตอร์ของคุณแบบอัตโนมัติ — ตั้งแต่
+รับใบงาน คัดกรองความลับ แยก git worktree ต่องาน รันขนานหลายเลน ตรวจผลด้วยเทสต์จริง
+ไปจนถึงเก็บ patch กลับเป็นหลักฐาน
 
 โปรเจกต์นี้เป็น **ต้นแบบสะอาด** ไม่มีรหัสจริง ไม่มีอีเมล ไม่มีรหัสโฟลเดอร์
 Google Drive และไม่มีพาธเครื่องส่วนตัว — ทุกค่าที่เป็นความลับถูกแทนด้วย
@@ -33,23 +34,34 @@ Obsidian note ──► inbox ──► คัดกรองความลั�
                                                    │
                           ┌────────────────────────┴───────────────────────┐
                           ▼ (ปกติ)                                          ▼ (ติดรหัสผ่าน/แคปชา)
-                    work (รันขนาน 6–8 เลน)                            auth-queue (HUMAN_AUTH_ONLY)
+            working/<id> + git worktree (รันขนาน ≤ max_lanes)          auth-queue (HUMAN_AUTH_ONLY)
                           │
+                          ▼
+               ตรวจหลักฐาน + verify_command (pytest)
                           ▼
                     outbox ──► กลับเข้า Obsidian / Google Drive
 ```
 
-1. **จดโน้ต** — คุณจดงาน/ไอเดียใน Obsidian (หรือจากมือถือ)
-2. **ดึงสถานะ** — สคริปต์อ่านสถานะงานจากโฟลเดอร์สะพาน (หรือ Drive ที่คุณตั้งเอง)
-3. **คัดกรองงาน** — งานที่เข้ามาจะถูกสแกนหาข้อมูลลับและคำสั่งอันตรายก่อนเสมอ
+1. **จดโน้ต / ออกใบงาน** — AiPASS หรือคุณเองเขียนใบงาน `.md` ลง `inbox/`
+   (โฟลเดอร์ในเครื่อง หรือโฟลเดอร์ที่ Google Drive for Desktop ซิงก์ไว้)
+2. **รอไฟล์นิ่ง** — ไฟล์ที่ยังซิงก์ไม่เสร็จ (อายุน้อยกว่า `min_age_seconds`) จะยังไม่ถูกหยิบ
+3. **คัดกรองงาน** — สแกนเนื้อหาและชื่อไฟล์หาข้อมูลลับและคำสั่งอันตราย
    ถ้าพบอีเมล โทเค็น รหัสโฟลเดอร์ Drive พาธส่วนตัว รหัสผ่าน/IP ภายใน หรือคำสั่ง
-   ทำลายไฟล์ (`rm -rf`, `del /f`, `drop table` ฯลฯ) จะถูกย้ายไป
-   `done/*.rejected.md` ทันที
-4. **จ่ายงานอัตโนมัติ** — งานที่ผ่านการคัดกรองจะเข้าคิวรันทันที ไม่ต้องรออนุมัติ
-   ยกเว้นงานที่ติดรหัสผ่านหรือแคปชา ซึ่งจะถูกดักไว้ในคิว `HUMAN_AUTH_ONLY`
-5. **รันขนาน** — งานถูกรันด้วย `worker_command` โดยขยายอัตโนมัติสูงสุด 6–8 เลน
-   ตาม RAM ที่วัดได้จริง (`max_parallel` เป็นจุดเริ่มต้น, `ram_per_lane_mb` เป็นงบต่อเลน)
-6. **เก็บผล** — ตรวจว่ามีหลักฐานจริงใน `outbox/` (0 โทเค็น) แล้วจึงย้ายงานไป `done/`
+   ทำลายไฟล์ (`rm -rf`, `del /f`, `drop table` ฯลฯ) จะถูกย้ายไป `done/*.rejected.md`
+   (เป็นด่านดักเบื้องต้น ไม่ใช่ sandbox — ดูหัวข้อความปลอดภัย)
+4. **ดัก HUMAN_AUTH_ONLY** — งานที่ต้องล็อกอิน/แคปชาไปรอใน `auth-queue/`
+   (เลือกได้ว่าดักจากคำค้นหรือจากป้าย `HUMAN_AUTH_ONLY` ในใบงาน)
+5. **รับงานเข้าเลน** — ใบงานถูกย้ายจาก `inbox/` ไป `working/<run-id>/task.md` ทันที
+   (ชื่อซ้ำได้ `-1`, `-2` ไม่ทับของเก่า) ถ้าตั้ง `project_repo` จะสร้าง
+   `git worktree` + branch `bridge/<run-id>` แยกต่องาน คลังหลักไม่ถูกแตะ
+6. **รันขนาน** — รัน `worker_command` หลายเลนพร้อมกัน จำนวนเลนขยายตาม RAM ว่างจริง
+   (วัดได้บน macOS / Linux / Windows) และไม่เกิน `max_lanes` งานใหม่ที่เข้ามาระหว่างรัน
+   ถูกหยิบทันทีที่มีเลนว่าง งานที่เกิน `round_minutes` ถูกฆ่าทั้ง process group
+7. **ตรวจหลักฐาน 0 โทเค็น** — ต้องมีไฟล์ใน outbox ของเลน หรือมีการแก้ไขใน worktree
+   (ระบบเขียน `changes.patch` ให้เอง) แล้วรัน `verify_command` (เช่น pytest) ต้องผ่าน
+8. **เก็บผล** — คัดลอกผลไป `outbox/<run-id>/` และสำเนาใบงานไป
+   `done/<ชื่อ>.<สถานะ>.md` (`done`, `verify-failed`, `no-evidence`, `timeout`, `failed`)
+   พร้อมบันทึกสรุปต่อท้าย `bridge.log.jsonl`
 
 ## ตัวอย่างการใช้งานจริง
 
@@ -130,12 +142,30 @@ dictionary หรือตัวตัดคำไทยเพิ่ม
 # สร้าง/อัปเดตดัชนี (incremental) แล้วค้น
 python scripts/vault_search.py --index-only --vault .
 python scripts/vault_search.py คำค้น --limit 10 --vault .
+
+# คลังที่โครงโฟลเดอร์ไม่เหมือนต้นฉบับ: เลือกโฟลเดอร์เอง และใช้คำพ้องของคุณเอง
+python scripts/vault_search.py คำค้น --vault ~/notes --roots Reference,Projects \
+  --synonyms my-synonyms.json        # [["แผนงาน","roadmap","plan"], ...]
+python scripts/vault_search.py คำค้น --vault ~/notes --roots all --db /tmp/vault.db
 ```
+
+ตัวเลือกเหล่านี้ตั้งผ่าน env ได้ด้วย: `VAULT_SEARCH_ROOTS`, `VAULT_SEARCH_SYNONYMS`,
+`VAULT_SEARCH_DB` ถ้าไม่ระบุ `--roots` และไม่พบโฟลเดอร์มาตรฐาน (`raw/`, `wiki/` ...)
+จะ index ทุก `.md` ในคลัง
+
+> **คลังที่อยู่ใน iCloud / Dropbox / OneDrive / Google Drive:** ดัชนี SQLite (WAL)
+> ห้ามอยู่ในโฟลเดอร์ที่ซิงก์ เพราะตัวซิงก์คัดลอกไฟล์ `-wal`/`-shm` กลางการเขียนจนฐานพัง
+> ระบบจึงย้ายดัชนีไปที่ `~/.cache/vault_search/` ให้อัตโนมัติเมื่อตรวจพบพาธแบบนี้
+
+ทดสอบกับคลัง Obsidian ขนาดราว 300 โน้ต (~35k บรรทัด) บน macOS: สร้างดัชนีครั้งแรก
+ไม่ถึง 3 วินาที ค้นแต่ละครั้ง ~0.05 วินาที
 
 ## ความต้องการของระบบ
 
 - Python 3.9 ขึ้นไป (ใช้เฉพาะ standard library ไม่ต้องติดตั้งแพ็กเกจเพิ่ม)
-- ไม่ต้องใช้ Google Drive API สำหรับต้นแบบนี้ — ใช้โฟลเดอร์ในเครื่องก่อนได้
+- `git` (เฉพาะเมื่อใช้ `project_repo` / worktree)
+- ไม่มีโค้ดเรียก Google Drive API — ถ้าจะรับใบงานจาก Drive ให้ใช้ Google Drive for
+  Desktop ซิงก์โฟลเดอร์ แล้วชี้ `bridge_root` ไปที่โฟลเดอร์นั้น (ดูหัวข้อด้านล่าง)
 
 ## เริ่มใช้งาน
 
@@ -163,6 +193,45 @@ python scripts/ai_bridge_coordinator.py --once
 > `--loop` จะรันค้างจนกว่าคุณจะหยุดเอง ใช้เมื่อตั้งเป็นงานตั้งเวลาเท่านั้น
 > ส่วนตัวตรวจงานควรใช้ `--once` หรือ `--selftest` เพื่อไม่ให้มีโปรเซสค้าง
 
+## ใช้กับ OpenCode + git worktree (แนะนำ)
+
+```yaml
+project_repo: ~/code/my-project
+verify_command: python -m pytest -q
+max_lanes: 4
+human_auth: marker
+worker_command: /opt/homebrew/bin/opencode run --model {model} --auto --archived --title {task_id} -f {task_file} "Complete the task in the attached file. Edit files only inside the current directory. Do not commit, push, or delete branches."
+model: opencode/deepseek-v4.1-flash-free
+```
+
+- ทุกงานได้ worktree ที่ `working/<run-id>/repo` บน branch `bridge/<run-id>` จาก `worktree_base`
+- ตัวทำรันใน worktree นั้น (`{repo_dir}`) — ไม่ต้องใส่ `-w` ให้ OpenCode
+- เสร็จแล้วระบบเขียน `outbox/<run-id>/changes.patch` (รวมไฟล์ใหม่ ไม่รวม `__pycache__`
+  / `node_modules`) และ `git-status.txt` แล้วรัน `verify_command` ใน worktree
+- ระบบ **ไม่ลบ** worktree หรือ branch ให้เอง ตรวจแล้ว merge เองได้เลย เช่น
+  `git merge bridge/fix-add` แล้วค่อย `git worktree remove ...` เมื่อไม่ใช้แล้ว
+- ใช้พาธเต็มของ `opencode` เพราะคำสั่งรันผ่าน `/bin/sh` จึงไม่เห็น alias ใน `.zshrc`
+
+ทดสอบจริง (OpenCode 2.4.5 + `deepseek-v4.1-flash-free`): ใบงานภาษาไทย "แก้บั๊ก add ให้เทสต์ผ่าน"
+จบใน 12 วินาที ได้ patch ที่ถูกต้อง pytest ผ่าน และ branch `main` ไม่ถูกแตะ
+
+## รับใบงานจาก Google Drive
+
+ไม่ต้องเขียนโค้ด OAuth: ติดตั้ง Google Drive for Desktop แล้วตั้ง
+
+```yaml
+bridge_root: ~/Library/CloudStorage/GoogleDrive-<บัญชี>/My Drive/AI-Bridge
+min_age_seconds: 10
+```
+
+AiPASS (ผ่าน Google Drive connector) เขียนใบงานลง `AI-Bridge/inbox/` บนคลาวด์ ไฟล์ซิงก์ลงเครื่อง
+แล้วสะพานหยิบไปรันเมื่อไฟล์นิ่งครบ `min_age_seconds` ผลใน `outbox/` ก็ซิงก์กลับขึ้น Drive
+ให้เปิดดูจากมือถือได้
+
+ถ้าใช้ `project_repo` อย่าให้ worktree อยู่ใน Drive (git + ตัวซิงก์ชนกัน) ให้ตั้ง `working_dir`
+เป็นพาธ absolute นอก Drive เช่น `working_dir: ~/ai-bridge-work` — เมื่อเป็นพาธ absolute
+โฟลเดอร์เลนจะอยู่ที่นั่นแทน `bridge_root/working`
+
 ## การตั้งค่า (`config.yaml`)
 
 | คีย์ | ความหมาย | ค่าแนะนำ |
@@ -173,23 +242,30 @@ python scripts/ai_bridge_coordinator.py --once
 | `approve_dir` | คิว HUMAN_AUTH_ONLY (เฉพาะรหัสผ่าน/แคปชา) | `auth-queue` |
 | `outbox_dir` | ผลงานที่จะดึงกลับ | `outbox` |
 | `done_dir` | งานจบ/ถูกปฏิเสธ | `done` |
+| `min_age_seconds` | ไฟล์ใน inbox ต้องนิ่งกี่วินาทีก่อนถูกหยิบ (กันไฟล์ซิงก์ไม่ครบ) | `10` |
 | `poll_seconds` | ระยะห่างการวนสแกน (วินาที) | `20` |
-| `round_minutes` | เวลาสูงสุดต่อหนึ่งรอบงาน | `25` |
-| `max_wall_minutes` | เวลารวมสูงสุดต่อชุดงาน | `90` |
-| `max_parallel` | จำนวนเลนเริ่มต้น (ขยายอัตโนมัติถึง `8` ตาม RAM จริง) | `2` |
+| `round_minutes` | เวลาสูงสุดต่องาน เกินแล้วฆ่าทั้ง process group | `25` |
+| `max_wall_minutes` | หลังจากนี้ไม่เริ่มงานใหม่ (งานที่ค้างรอใน inbox) | `90` |
+| `max_parallel` | จำนวนเลนขั้นต่ำ | `2` |
+| `max_lanes` | เพดานเลน (สูงสุด `8`) — ตั้งเท่า `max_parallel` เพื่อปิดการขยายอัตโนมัติ | `4` |
 | `ram_per_lane_mb` | RAM ว่างต่อ 1 เลน ใช้คำนวณจำนวนเลนอัตโนมัติ | `512` |
-| `approve_required` | ดักงานสะอาดไว้รออนุมัติด้วยหรือไม่ (`false` = รันอัตโนมัติ; งาน HUMAN_AUTH_ONLY เข้า `auth-queue` เสมอ) | `false` |
-| `worker_command` | คำสั่งรันงาน (`{task_file}`, `{outbox_dir}`, `{work_dir}`, `{model}`) | ปรับตามเครื่อง |
+| `human_auth` | `keywords` (ดักจากคำค้น) / `marker` (ดักเฉพาะใบงานที่มี `HUMAN_AUTH_ONLY`) / `off` | `keywords` |
+| `approve_required` | ดักงานสะอาดไว้รออนุมัติด้วยหรือไม่ (`false` = รันอัตโนมัติ) | `false` |
+| `project_repo` | (ไม่บังคับ) git repo ที่จะแตก worktree ต่องาน | — |
+| `worktree_base` | commit/branch ตั้งต้นของ worktree | `HEAD` |
+| `branch_prefix` | คำนำหน้าชื่อ branch ของแต่ละงาน | `bridge/` |
+| `verify_command` | (ไม่บังคับ) คำสั่งตรวจผลใน worktree ต้อง exit 0 จึงนับว่า done | `python -m pytest -q` |
+| `verify_minutes` | เวลาสูงสุดของ `verify_command` | `10` |
+| `worker_command` | คำสั่งรันงาน (`{task_file}`, `{outbox_dir}`, `{work_dir}`, `{repo_dir}`, `{task_id}`, `{model}` — quote ให้อัตโนมัติ) | ปรับตามเครื่อง |
 | `model` | ชื่อโมเดลฟรีที่ใช้เป็นตัวทำ (ส่งผ่าน `{model}`) | ใส่รุ่นที่คุณมีสิทธิ์ |
 | `notify_channel` | ช่องทางแจ้งเตือน | `none` |
 | `vault_path` | (ไม่บังคับ) คลังโน้ตที่จะเชื่อมลิงก์ `AI-Bridge/vault` | `./simple-brain-vault` |
 
 ## วิธีปรับจูนตามเครื่องของแต่ละคน
 
-- **เครื่อง RAM น้อย** — ลด `max_parallel` เหลือ `1` และเพิ่ม `round_minutes`
-  เพื่อไม่ให้หลายงานแย่งหน่วยความจำพร้อมกัน
-- **เครื่องแรง** — เพิ่ม `max_parallel` ได้สูงสุด `6–8` เลนตาม RAM ที่วัดได้จริง
-  แต่ต้องมั่นใจว่าแต่ละงานไม่เขียนไฟล์ทับกัน (แยกโฟลเดอร์งาน)
+- **เครื่อง RAM น้อย** — ตั้ง `max_parallel: 1` และ `max_lanes: 1`
+- **เครื่องแรง** — เพิ่ม `max_lanes` ได้ถึง `8` ถ้าใช้ `project_repo` แต่ละงานมี
+  worktree ของตัวเองอยู่แล้ว จึงไม่เขียนไฟล์ทับกัน
 - **โมเดลฟรีจำกัดโควตา** — เพิ่ม `poll_seconds` และลดจำนวนงานต่อรอบ
   เพื่อเว้นช่วงให้โควตาฟื้น
 - **งานยาว** — เพิ่ม `max_wall_minutes` แต่ควรซอยงานย่อยให้จบใน `round_minutes`
@@ -207,10 +283,21 @@ python scripts/ai_bridge_coordinator.py --once
 ## ความปลอดภัย
 
 - สคริปต์จะ **ปฏิเสธ** งานที่มีอีเมล โทเค็น รหัสโฟลเดอร์ Drive รหัสผ่าน/IP ภายใน
-  หรือพาธส่วนตัว และ **ปฏิเสธงานที่ฝังคำสั่งอันตราย** (prompt injection) เช่น
-  `rm -rf`, `del /f`, `drop table`, `git push --force`
-- `worker_command` ที่มีคำสั่งทำลายไฟล์จะไม่ถูกรันเด็ดขาด และโค้ด **ไม่ลบไฟล์ถาวร**
-  ทุกอย่างใช้การย้าย (`shutil.move`) ไป `done/` เท่านั้น
+  หรือพาธส่วนตัว และงานที่มีคำสั่งอันตรายแบบตรงตัว เช่น `rm -rf`, `del /f`,
+  `drop table`, `git push --force`
+- **ตัวกรองนี้เป็น regex ดักเบื้องต้น ไม่ใช่ sandbox** คำสั่งทำลายที่เขียนอ้อม ๆ
+  (เช่น `shutil.rmtree(...)`, `find . -delete`) ผ่านได้ ถ้าตัวทำเป็น coding agent ที่เปิด
+  auto-approve (เช่น `opencode run --auto`) ด่านจริงคือสิทธิ์ของตัว agent เอง:
+  ตั้ง permission deny ใน config ของ agent, รันใน worktree, ใช้บัญชี/เครื่องที่ไม่มีของสำคัญ
+- ชื่อไฟล์ใบงานไม่ถูกส่งเข้า shell (ใบงานถูกย้ายเป็น `task.md` และทุกค่าใน
+  `worker_command` ถูก quote) ชื่อไฟล์อย่าง ``x$(cmd).md`` จึงรันคำสั่งไม่ได้
+- ตัวทำไม่ได้รับ stdin (ปิดไว้) จึงไม่ค้างรอพิมพ์ และเมื่อหมดเวลาจะถูกฆ่าพร้อม process ลูก
+  (ทดสอบกับ `opencode run` แล้ว: ฆ่าแล้ว agent หยุดแก้ไฟล์จริง)
+- กด Ctrl-C หรือส่ง SIGTERM: ทุกเลนถูกฆ่าทั้ง process group งานที่ค้างได้สถานะ
+  `interrupted` ใน `done/` (ไม่ถูกนำกลับเข้าคิวเอง) ถ้าเครื่องดับหรือโดน `kill -9`
+  เลนที่ไม่มี `result.json` จะถูกรายงานเป็น `stale` ตอนเริ่มรอบถัดไป
+- `worker_command` ที่มีคำสั่งทำลายไฟล์จะไม่ถูกรัน และโค้ด **ไม่ลบไฟล์ถาวร**
+  (ใช้การย้าย/คัดลอกไป `done/` และไม่ลบ worktree/branch)
 - รัน `python scripts/scan_secrets.py .` ก่อน `git push` ขึ้นคลังสาธารณะ
   ให้ผลเป็น `OK: no secrets found` ทุกครั้ง
 - อย่า commit `config.yaml` (มีใน `.gitignore` แล้ว) — ให้ commit เฉพาะ
@@ -222,18 +309,19 @@ python scripts/ai_bridge_coordinator.py --once
 python -m pytest tests -q
 ```
 
-## สกิลประสานงาน (v3.3)
+## สกิลประสานงาน (v3.4)
 
-ดู `skills/aipass-bridge-coordinator/SKILL.md` (เวอร์ชัน **3.3**) สำหรับวิธีใช้เป็น
+ดู `skills/aipass-bridge-coordinator/SKILL.md` (เวอร์ชัน **3.4**) สำหรับวิธีใช้เป็น
 สกิลของ AI — สรุปหลักในรุ่นนี้:
 
 - **อ่านเฉพาะบริบทที่คัดกรองแล้ว** — เปิดแชทใหม่ให้อ่านแค่
-  `work/[EXAMPLE_ID]/preflight_context.md` และไฟล์งานของงานนั้น ห้ามกวาดเปิด
+  `working/[EXAMPLE_ID]/task.md` (และ `preflight_context.md` ถ้าผู้วางแผนเขียนไว้ให้) ห้ามกวาดเปิด
   ไฟล์สำรองหรือล็อกดิบที่ค้างใน `outbox/`
-- **จ่ายงานตรง รันขนานอัตโนมัติสูงสุด 6–8 เลน** ตามหน่วยความจำที่วัดได้จริง
-  (ไม่พักรออนุมัติทุกงาน)
+- **จ่ายงานตรง รันขนานอัตโนมัติ** ตามหน่วยความจำที่วัดได้จริง ไม่เกิน `max_lanes`
+  (ไม่พักรออนุมัติทุกงาน) และแยก git worktree ต่องานเมื่อตั้ง `project_repo`
 - **`HUMAN_AUTH_ONLY` เฉพาะงานติดรหัสผ่านหรือแคปชา** — งานอื่นรันตรงอัตโนมัติ
-- **ด่านตรวจหลักฐานเชิงประจักษ์ 0 โทเค็น** — ต้องมีผลรันจริงก่อนบอกว่าเสร็จ
+- **ด่านตรวจหลักฐานเชิงประจักษ์ 0 โทเค็น** — ต้องมี patch/ไฟล์ผลจริง และ
+  `verify_command` ผ่าน ก่อนบอกว่าเสร็จ
 - **ย่อรหัสแฮชในรายงานไม่เกิน 8–12 ตัวอักษร** เพื่อให้เปิดอ่านง่าย
 - **ไม่ใส่ค่าส่วนตัว** — ค่าที่เป็นความลับใช้ป้ายแทน เช่น `[YOUR_DRIVE_ID]`
 

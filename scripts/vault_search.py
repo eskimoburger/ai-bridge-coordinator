@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,12 @@ from pathlib import Path, PurePosixPath
 
 ROOTS = ("raw", "archive/Daily", "wiki", "งานที่ทำอยู่")
 DB_REL = Path(".system") / "runtime" / "vault_search" / "index.db"
+# Folders synced by iCloud/Dropbox/OneDrive/Google Drive must not hold a live
+# SQLite WAL database (sync clients copy -wal/-shm files mid-write and corrupt
+# it), so for those vaults the index goes to a local cache instead.
+SYNCED_MARKERS = ("Mobile Documents", "CloudStorage", "Dropbox", "OneDrive", "Google Drive")
+CACHE_DIR = Path.home() / ".cache" / "vault_search"
+_DB_OVERRIDE: Path | None = None
 SYNC_CONFLICT_MARK = ".sync-conflict"
 THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
 
@@ -141,7 +148,33 @@ def default_vault_root() -> Path:
 
 
 def db_path_for(vault: Path | str) -> Path:
-    return Path(vault).resolve() / DB_REL
+    """Index location: ``--db`` / ``$VAULT_SEARCH_DB``, else inside the vault,
+    else (for cloud-synced vaults) ``~/.cache/vault_search/<hash>/index.db``."""
+    override = _DB_OVERRIDE or os.environ.get("VAULT_SEARCH_DB")
+    if override:
+        return Path(override).expanduser().resolve()
+    vault = Path(vault).resolve()
+    if any(marker in str(vault) for marker in SYNCED_MARKERS):
+        digest = hashlib.sha1(str(vault).encode("utf-8")).hexdigest()[:12]
+        return CACHE_DIR / f"{vault.name}-{digest}" / "index.db"
+    return vault / DB_REL
+
+
+def configure(roots=None, synonyms_file=None, db=None) -> None:
+    """Override the folder roots, synonym groups and DB path (CLI or env vars)."""
+    global ROOTS, SYNONYM_GROUPS, _DB_OVERRIDE
+    roots = roots if roots is not None else os.environ.get("VAULT_SEARCH_ROOTS")
+    if roots:
+        parts = tuple(r.strip() for r in str(roots).split(",") if r.strip())
+        ROOTS = () if parts in (("all",), (".",)) else parts
+    synonyms_file = synonyms_file or os.environ.get("VAULT_SEARCH_SYNONYMS")
+    if synonyms_file:
+        groups = json.loads(Path(synonyms_file).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(groups, list) or not all(isinstance(g, list) for g in groups):
+            raise ValueError("synonyms file must be a JSON list of lists of strings")
+        SYNONYM_GROUPS = tuple(tuple(str(t) for t in g) for g in groups)
+    if db:
+        _DB_OVERRIDE = Path(db).expanduser().resolve()
 
 
 def iter_markdown(vault: Path | str):
@@ -496,6 +529,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--rebuild", action="store_true", help="drop the index and rebuild from scratch"
     )
+    p.add_argument(
+        "--roots", default=None,
+        help="comma-separated folders to index, or 'all' (env VAULT_SEARCH_ROOTS)",
+    )
+    p.add_argument(
+        "--synonyms", default=None,
+        help="JSON file: list of synonym groups (env VAULT_SEARCH_SYNONYMS)",
+    )
+    p.add_argument("--db", default=None, help="index file path (env VAULT_SEARCH_DB)")
     return p
 
 
@@ -507,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     args = _build_parser().parse_args(argv)
+    configure(roots=args.roots, synonyms_file=args.synonyms, db=args.db)
     vault = Path(args.vault).resolve() if args.vault else default_vault_root()
 
     if args.rebuild:

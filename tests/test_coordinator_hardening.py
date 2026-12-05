@@ -1,0 +1,319 @@
+"""Tests for lane isolation, worktrees, the verify gate and timeout kills."""
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import ai_bridge_coordinator as coord  # noqa: E402
+
+PY = shlex.quote(sys.executable)
+POSIX = os.name != "nt"
+
+
+def _cfg(tmp: Path, worker_command: str, **extra) -> dict:
+    cfg = {
+        "bridge_root": str(tmp / "bridge"),
+        "worker_command": worker_command,
+        "max_parallel": 2,
+        "max_lanes": 2,
+        "round_minutes": 1,
+        "max_wall_minutes": 2,
+    }
+    cfg.update(extra)
+    return cfg
+
+
+def _inbox(cfg: dict) -> Path:
+    inbox = Path(cfg["bridge_root"]) / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    return inbox
+
+
+def _script(tmp: Path, name: str, body: str) -> str:
+    path = tmp / name
+    path.write_text(body, encoding="utf-8")
+    return f"{PY} {shlex.quote(str(path))}"
+
+
+def _git_repo(tmp: Path) -> Path:
+    repo = tmp / "project"
+    repo.mkdir()
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "bridge" + "@" + "example" + ".invalid"],
+        ["config", "user.name", "bridge"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    (repo / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (repo / "test_app.py").write_text(
+        "from app import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    return repo
+
+
+# ------------------------------------------------------------------ config parsing
+
+def test_load_config_keeps_hash_inside_values(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "model: provider/model#high   # inline comment\n"
+        "worker_command: \"run --tag '#1' {task_file}\"  # another\n"
+        "max_parallel: 3 # lanes\n",
+        encoding="utf-8",
+    )
+    cfg = coord.load_config(cfg_file)
+    assert cfg["model"] == "provider/model#high"
+    assert cfg["worker_command"] == "run --tag '#1' {task_file}"
+    assert cfg["max_parallel"] == 3
+
+
+# ------------------------------------------------------------------ lanes
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+def test_macos_ram_detection_is_nonzero():
+    assert coord.available_ram_mb() > 0
+
+
+def test_max_lanes_caps_scaling():
+    lanes, _ = coord.effective_parallel({"max_parallel": 1, "max_lanes": 1, "ram_per_lane_mb": 64})
+    assert lanes == 1
+
+
+# ------------------------------------------------------------------ safety
+
+def test_filename_cannot_inject_shell(tmp_path):
+    worker = _script(
+        tmp_path, "w.py",
+        "import pathlib, sys\n"
+        "pathlib.Path(sys.argv[2], 'ok.txt').write_text('ok')\n",
+    )
+    cfg = _cfg(tmp_path, worker + " {task_file} {outbox_dir}")
+    evil = _inbox(cfg) / "x$(touch pwned)`touch pwned2`.md"
+    evil.write_text("งานธรรมดา", encoding="utf-8")
+
+    summary = coord.scan_once(cfg)
+
+    assert not list(tmp_path.rglob("pwned*"))
+    assert [r["status"] for r in summary["runs"]] == ["done"], summary
+
+
+def test_rerun_with_same_name_needs_fresh_evidence(tmp_path):
+    flag = tmp_path / "write-evidence"
+    worker = _script(
+        tmp_path, "w.py",
+        "import pathlib, sys\n"
+        f"if pathlib.Path({str(flag)!r}).exists():\n"
+        "    pathlib.Path(sys.argv[1], 'out.txt').write_text('fresh')\n",
+    )
+    cfg = _cfg(tmp_path, worker + " {outbox_dir}")
+    inbox = _inbox(cfg)
+
+    flag.write_text("1")
+    (inbox / "same.md").write_text("รอบแรก", encoding="utf-8")
+    first = coord.scan_once(cfg)
+    assert [r["status"] for r in first["runs"]] == ["done"]
+
+    flag.unlink()
+    (inbox / "same.md").write_text("รอบสอง", encoding="utf-8")
+    second = coord.scan_once(cfg)
+    assert [r["status"] for r in second["runs"]] == ["no-evidence"], second
+    assert second["runs"][0]["task_id"] == "same-1"
+
+
+@pytest.mark.skipif(not POSIX, reason="process-group kill is POSIX here")
+def test_timeout_kills_child_processes(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    cmd = f"sleep 60 & echo $! > {shlex.quote(str(pid_file))}; wait"
+    cfg = _cfg(tmp_path, cmd, round_seconds=1)
+    (_inbox(cfg) / "slow.md").write_text("งานช้า", encoding="utf-8")
+
+    summary = coord.scan_once(cfg)
+
+    assert [r["status"] for r in summary["runs"]] == ["timeout"], summary
+    child = int(pid_file.read_text().strip())
+    time.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+
+
+def test_worker_stdin_is_closed(tmp_path):
+    worker = _script(
+        tmp_path, "w.py",
+        "import pathlib, sys\n"
+        "data = sys.stdin.read()\n"
+        "pathlib.Path(sys.argv[1], 'stdin.txt').write_text(repr(data))\n",
+    )
+    cfg = _cfg(tmp_path, worker + " {outbox_dir}", round_seconds=10)
+    (_inbox(cfg) / "t.md").write_text("งาน", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    assert [r["status"] for r in summary["runs"]] == ["done"], summary
+
+
+def test_unsettled_file_waits(tmp_path):
+    cfg = _cfg(tmp_path, "true", min_age_seconds=3600)
+    (_inbox(cfg) / "syncing.md").write_text("ยังซิงก์ไม่เสร็จ", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    assert summary["runs"] == [] and summary["deferred"] == ["syncing.md"]
+
+
+def test_marker_mode_only_parks_explicit_tasks(tmp_path):
+    worker = _script(tmp_path, "w.py", "import pathlib, sys\npathlib.Path(sys.argv[1], 'a').write_text('x')\n")
+    cfg = _cfg(tmp_path, worker + " {outbox_dir}", human_auth="marker")
+    inbox = _inbox(cfg)
+    (inbox / "feature.md").write_text("เพิ่มหน้า reset password ในระบบ login", encoding="utf-8")
+    (inbox / "needs-human.md").write_text("HUMAN_AUTH_ONLY: ต้องล็อกอินเว็บธนาคาร", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    assert summary["accepted"] == ["feature.md"], summary
+    assert [a["task"] for a in summary["auth_required"]] == ["needs-human.md"]
+
+
+def test_new_tasks_are_picked_up_while_lanes_run(tmp_path):
+    worker = _script(
+        tmp_path, "w.py",
+        "import pathlib, sys, time\n"
+        "task = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+        "if 'first' in task:\n"
+        "    pathlib.Path(sys.argv[3], 'late.md').write_text('late task', encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[2], 'out.txt').write_text('ok')\n",
+    )
+    cfg = _cfg(tmp_path, worker + " {task_file} {outbox_dir} " + shlex.quote(str(tmp_path / "bridge" / "inbox")))
+    (_inbox(cfg) / "first.md").write_text("first", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    assert summary["accepted"] == ["first.md", "late.md"], summary
+
+
+# ------------------------------------------------------------------ git worktree + verify
+
+def _fixer(tmp: Path, fix: bool) -> str:
+    body = "import pathlib\n"
+    if fix:
+        body += "pathlib.Path('app.py').write_text('def add(a, b):\\n    return a + b\\n')\n"
+        body += "pathlib.Path('NOTES.md').write_text('fixed add')\n"
+        body += "pathlib.Path('__pycache__').mkdir(exist_ok=True)\n"
+        body += "pathlib.Path('__pycache__', 'app.cpython-39.pyc').write_bytes(b'junk')\n"
+    else:
+        body += "pathlib.Path('NOTES.md').write_text('looked but did not fix')\n"
+    return _script(tmp, "fixer.py", body)
+
+
+def test_worktree_and_verify_gate_pass(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(
+        tmp_path, _fixer(tmp_path, fix=True),
+        project_repo=str(repo),
+        verify_command=f"{PY} -m pytest -q -p no:cacheprovider",
+    )
+    (_inbox(cfg) / "fix-add.md").write_text("แก้ฟังก์ชัน add ให้เทสต์ผ่าน", encoding="utf-8")
+
+    summary = coord.scan_once(cfg)
+    run = summary["runs"][0]
+
+    assert run["status"] == "done", run
+    assert run["branch"] == "bridge/fix-add"
+    assert run["git"]["changed"] is True
+    assert "changes.patch" in run["evidence"]
+    patch = (Path(run["outbox"]) / "changes.patch").read_text(encoding="utf-8")
+    assert "return a + b" in patch and "NOTES.md" in patch
+    assert "__pycache__" not in patch
+    # main checkout untouched, branch kept for review
+    assert "a - b" in (repo / "app.py").read_text(encoding="utf-8")
+    branches = subprocess.run(["git", "branch", "--list", "bridge/*"], cwd=repo,
+                              capture_output=True, text=True).stdout
+    assert "bridge/fix-add" in branches
+
+
+def test_verify_gate_blocks_unfixed_work(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(
+        tmp_path, _fixer(tmp_path, fix=False),
+        project_repo=str(repo),
+        verify_command=f"{PY} -m pytest -q -p no:cacheprovider",
+    )
+    inbox = _inbox(cfg)
+    (inbox / "a.md").write_text("งาน A", encoding="utf-8")
+    (inbox / "b.md").write_text("งาน B", encoding="utf-8")
+
+    summary = coord.scan_once(cfg)
+
+    assert sorted(r["status"] for r in summary["runs"]) == ["verify-failed", "verify-failed"]
+    assert {r["branch"] for r in summary["runs"]} == {"bridge/a", "bridge/b"}
+    done = Path(cfg["bridge_root"]) / "done"
+    assert (done / "a.verify-failed.md").exists()
+
+
+def test_no_changes_in_worktree_is_no_evidence(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, "true", project_repo=str(repo))
+    (_inbox(cfg) / "noop.md").write_text("ไม่ทำอะไร", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    assert summary["runs"][0]["status"] == "no-evidence", summary
+
+
+# ------------------------------------------------------------------ interrupt / crash recovery
+
+@pytest.mark.skipif(not POSIX, reason="signals are POSIX here")
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_signal_stops_coordinator_and_kills_lanes(tmp_path, sig):
+    import signal
+
+    pid_file = tmp_path / "child.pid"
+    bridge = tmp_path / "bridge"
+    (bridge / "inbox").mkdir(parents=True)
+    (bridge / "inbox" / "long.md").write_text("งานยาว", encoding="utf-8")
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"bridge_root: {bridge}\n"
+        f"worker_command: sleep 120 & echo $! > {shlex.quote(str(pid_file))}; wait\n"
+        "round_minutes: 5\nmax_parallel: 1\nmax_lanes: 1\n",
+        encoding="utf-8",
+    )
+    script = Path(coord.__file__)
+    proc = subprocess.Popen([sys.executable, str(script), "--once", "--config", str(cfg_file)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 15
+    while not pid_file.exists() or not pid_file.read_text().strip():
+        assert time.time() < deadline, "worker never started"
+        time.sleep(0.1)
+    child = int(pid_file.read_text().strip())
+
+    started = time.time()
+    proc.send_signal(getattr(signal, sig))
+    proc.communicate(timeout=20)
+
+    assert time.time() - started < 15
+    assert proc.returncode == 130
+    time.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+    result = json.loads((bridge / "working" / "long" / "result.json").read_text(encoding="utf-8"))
+    assert result["status"] == "interrupted"
+    assert (bridge / "done" / "long.interrupted.md").exists()
+
+
+def test_stale_lane_is_reported_not_rerun(tmp_path):
+    cfg = _cfg(tmp_path, "true")
+    lane = Path(cfg["bridge_root"]) / "working" / "crashed"
+    lane.mkdir(parents=True)
+    (lane / "task.md").write_text("ค้างจากเครื่องดับ", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    assert summary["stale"] == ["crashed"] and summary["runs"] == []
+
+
+def test_absolute_working_dir_lives_outside_bridge_root(tmp_path):
+    outside = tmp_path / "local-work"
+    worker = _script(tmp_path, "w.py", "import pathlib, sys\npathlib.Path(sys.argv[1], 'a').write_text('x')\n")
+    cfg = _cfg(tmp_path, worker + " {outbox_dir}", working_dir=str(outside))
+    (_inbox(cfg) / "t.md").write_text("งาน", encoding="utf-8")
+    summary = coord.scan_once(cfg)
+    assert summary["runs"][0]["status"] == "done"
+    assert (outside / "t" / "result.json").exists()
