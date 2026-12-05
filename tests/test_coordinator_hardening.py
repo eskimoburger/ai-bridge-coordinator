@@ -759,3 +759,19 @@ def test_results_diff_limit_says_when_it_cut(tmp_path):
     assert "was cut" not in full
     short = coord.format_results(items, repo, diff_chars=50)
     assert "was cut at 50 of" in short and "outbox/fix-add/changes.patch" in short
+
+
+def test_results_skip_runs_from_another_project(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    assert coord.finished_since(cfg, 0)[0]["result"]["project"] == str(repo)
+    other = dict(cfg, project_repo=str(tmp_path / "other"))
+    (tmp_path / "other").mkdir()
+    assert coord.finished_since(other, 0) == []
+
+
+def test_auto_accept_is_written_to_the_outbox_result(tmp_path):
+    repo, cfg = _auto_cfg(tmp_path)
+    (_inbox(cfg) / "fix-add.md").write_text("fix", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    saved = json.loads((Path(run["outbox"]) / "result.json").read_text(encoding="utf-8"))
+    assert saved["auto_accept"]["merged"] == run["auto_accept"]["merged"]

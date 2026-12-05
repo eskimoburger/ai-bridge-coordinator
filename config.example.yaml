@@ -89,6 +89,8 @@ results_port: 0
 results_auto_paste: false
 # ตัด diff ในสรุปผลที่ส่งให้ AiPASS ที่กี่ตัวอักษรต่องาน (โหมด auto-accept ควรให้เห็นครบ)
 results_diff_chars: 20000
+# ครั้งแรกที่ browser ดึงผล (ยังไม่เคยดึง) ย้อนหลังกี่ชั่วโมง
+results_first_hours: 6
 
 # !!! โหมดอันตราย (เหมือน --dangerously-skip-permissions ของ Claude) ค่าเริ่มต้นปิด !!!
 # งานที่เทสต์ผ่าน (done) ถูก merge เข้า auto_accept_branch ให้เลยโดยไม่มีคนตรวจ

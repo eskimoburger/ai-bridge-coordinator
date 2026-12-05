@@ -17,50 +17,101 @@
     }
   }
 
-  function suggestName(text) {
+  const FILE_LABEL = /\bbridge-([a-z0-9][a-z0-9-]*)\.md\b/i;
+  const STABLE_MS = 3000; // the answer must stop changing this long before the button is enabled
+
+  // The planner names each task on a "File: bridge-<name>.md" line just above the block. Walk back
+  // from the block (crossing shadow roots) to the nearest such label, but never past another code
+  // block, so a label that belongs to an earlier task is not reused.
+  function labelledName(host) {
+    let node = host;
+    for (let depth = 0; node && depth < 8; depth++) {
+      let sib = node.previousElementSibling;
+      for (let n = 0; sib && n < 6; n++, sib = sib.previousElementSibling) {
+        if (sib.matches("pre, code-block, .code-block") || sib.querySelector("pre")) return null;
+        const m = (sib.textContent || "").match(FILE_LABEL);
+        if (m) return m[1].toLowerCase();
+      }
+      node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+    }
+    return null;
+  }
+
+  function suggestName(text, host) {
+    const fromLabel = labelledName(host);
+    if (fromLabel) return slug(fromLabel);
+    const inside = text.match(FILE_LABEL);
+    if (inside) return slug(inside[1]);
     const heading = (text.match(/^#\s+(.+)$/m) || [])[1] || "";
     return slug(heading) || "task";
   }
 
-  function makeButton(pre) {
+  function paint(btn, text, color, disabled) {
+    btn.textContent = text;
+    btn.style.background = color;
+    btn.style.borderColor = color;
+    btn.disabled = disabled;
+    btn.style.cursor = disabled ? "default" : "pointer";
+  }
+
+  function makeButton(pre, host) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.textContent = "ส่งเข้า AI-Bridge";
     btn.setAttribute(MARK, "button");
+    btn.title = "คลิก = ส่งทันที, Shift-คลิก = ตั้งชื่องานเอง";
     btn.style.cssText = [
-      "margin:6px 0 12px", "padding:6px 14px", "border-radius:16px",
-      "border:1px solid #1a73e8", "background:#1a73e8", "color:#fff",
-      "font:500 13px/1.4 system-ui,sans-serif", "cursor:pointer",
+      "margin:6px 0 12px", "padding:6px 14px", "border-radius:16px", "border:1px solid",
+      "color:#fff", "font:500 13px/1.4 system-ui,sans-serif",
     ].join(";");
+    paint(btn, "รอ AiPASS พิมพ์จบ...", "#9aa0a6", true);
 
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (event) => {
       const text = pre.innerText.trim();
-      const answer = window.prompt("ชื่องาน (a-z, 0-9, -)", suggestName(text));
-      if (answer === null) return;
-      const name = slug(answer) || `task-${Date.now()}`;
-      btn.disabled = true;
-      btn.textContent = "กำลังส่ง...";
+      let name = suggestName(text, host);
+      if (event.shiftKey) {
+        const answer = window.prompt("ชื่องาน (a-z, 0-9, -)", name);
+        if (answer === null) return;
+        name = slug(answer) || name;
+      }
+      if (btn.dataset.sent && !window.confirm(`ส่งใบงานนี้ไปแล้ว (${btn.dataset.sent}) จะส่งซ้ำอีกครั้งไหม?`)) return;
+      paint(btn, "กำลังส่ง...", "#1a73e8", true);
       chrome.runtime.sendMessage({ type: "ai-bridge-save", name, text }, (res) => {
         const ok = res && res.ok && !chrome.runtime.lastError;
-        btn.textContent = ok ? `ส่งแล้ว: ${res.file}` : "ส่งไม่สำเร็จ ลองอีกครั้ง";
-        btn.style.background = ok ? "#188038" : "#d93025";
-        btn.style.borderColor = btn.style.background;
-        btn.disabled = false;
+        if (ok) btn.dataset.sent = res.file;
+        paint(btn, ok ? `ส่งแล้ว: ${res.file}` : "ส่งไม่สำเร็จ ลองอีกครั้ง", ok ? "#188038" : "#d93025", false);
       });
     });
     return btn;
   }
 
+  const tracked = new Map(); // pre -> {btn, text, since}
+
   function scan() {
+    const now = Date.now();
     for (const pre of walk(document)) {
-      if (pre.hasAttribute(MARK)) continue;
       const text = pre.innerText || "";
-      if (!TASK_HINT.test(text)) continue; // still streaming, or not a task: check again next tick
-      pre.setAttribute(MARK, "seen");
-      // Put the button after the whole code-block widget when there is one, else after <pre>.
-      const host = pre.closest("code-block, .code-block") || pre;
-      host.insertAdjacentElement("afterend", makeButton(pre));
+      if (!pre.hasAttribute(MARK)) {
+        if (!TASK_HINT.test(text)) continue; // not a task (or not yet): check again next tick
+        pre.setAttribute(MARK, "seen");
+        // Put the button after the whole code-block widget when there is one, else after <pre>.
+        const host = pre.closest("code-block, .code-block") || pre;
+        const btn = makeButton(pre, host);
+        host.insertAdjacentElement("afterend", btn);
+        tracked.set(pre, { btn, text, since: now });
+        continue;
+      }
+      const t = tracked.get(pre);
+      if (!t) continue;
+      if (text !== t.text) { // still streaming: keep the button waiting
+        t.text = text;
+        t.since = now;
+        if (!t.btn.dataset.sent) paint(t.btn, "รอ AiPASS พิมพ์จบ...", "#9aa0a6", true);
+      } else if (now - t.since >= STABLE_MS && t.btn.disabled && !t.btn.dataset.sent
+                 && t.btn.textContent.startsWith("รอ")) {
+        paint(t.btn, "ส่งเข้า AI-Bridge", "#1a73e8", false);
+      }
     }
+    for (const pre of tracked.keys()) if (!pre.isConnected) tracked.delete(pre);
   }
 
   // ------------------------------------------------------------ pull results back into the chat
@@ -157,7 +208,15 @@
     return btn;
   }
 
-  const isEmpty = (el) => !(el.tagName === "TEXTAREA" ? el.value : el.textContent).trim();
+  // Editors such as ProseMirror (AiPASS) draw the placeholder as real text inside the box, marked
+  // aria-hidden / contenteditable="false"; ignore those parts when deciding whether the box is empty.
+  function isEmpty(el) {
+    if (el.tagName === "TEXTAREA") return !el.value.trim();
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('[aria-hidden="true"], [contenteditable="false"], [data-placeholder]')
+      .forEach((n) => n.remove());
+    return !copy.textContent.trim();
+  }
 
   // Every 20 s while the tab is visible: look for new results without marking them pulled.
   // With results_auto_paste on, paste them into an EMPTY chat box (never over your typing) and

@@ -586,6 +586,7 @@ def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
         worktree = create_worktree(cfg, repo, run_id, work_dir / "repo")
         result["branch"] = worktree["branch"]
         result["base"] = worktree["base"][:12]
+        result["project"] = str(repo)
         cwd = Path(worktree["path"])
 
     values = {
@@ -781,6 +782,17 @@ def auto_accept_problem(cfg: dict) -> str | None:
     return None
 
 
+def _rewrite_outbox_result(run: dict) -> None:
+    """Keep the outbox copy of result.json in step after auto-accept added to it."""
+    if not run.get("auto_accept") or not run.get("outbox"):
+        return
+    try:
+        Path(run["outbox"], "result.json").write_text(
+            json.dumps(run, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def auto_accept(cfg: dict, run: dict) -> None:
     """DANGEROUS, opt-in: merge a passing task into the project without a human review.
 
@@ -849,6 +861,7 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
                     running.pop(future)
                     run = future.result()
                     auto_accept(cfg, run)
+                    _rewrite_outbox_result(run)
                     runs.append(run)
         except KeyboardInterrupt:
             killed = stop_all_workers()
@@ -1017,7 +1030,10 @@ def _outbox_results(cfg: dict) -> dict[str, tuple[dict, Path]]:
 
 
 def finished_since(cfg: dict, since: float) -> list[dict]:
-    """Tasks whose ``done/`` record is newer than ``since`` (epoch seconds), newest first."""
+    """Tasks whose ``done/`` record is newer than ``since`` (epoch seconds), newest first.
+
+    Runs recorded for a different ``project_repo`` are left out.
+    """
     done = _dir(cfg, "done_dir", "done")
     if not done.is_dir():
         return []
@@ -1033,14 +1049,21 @@ def finished_since(cfg: dict, since: float) -> list[dict]:
         if mtime > since:
             items.append({"name": parts[0], "status": parts[1], "finished": mtime})
     items.sort(key=lambda item: item["finished"], reverse=True)
-    items = items[:RESULTS_MAX_TASKS]
     runs = _outbox_results(cfg)
+    repo = _project_repo(cfg)
+    kept = []
     for item in items:
         data, folder = runs.get(item["name"] + ".md", ({}, None))
         item["result"] = data if data.get("status") == item["status"] else {}
+        project = item["result"].get("project")
+        if project and repo is not None and Path(project) != repo:
+            continue
         item["outbox"] = folder if item["result"] else None
         item["review"] = _review_outcome(cfg, item["name"], item["finished"])
-    return items
+        kept.append(item)
+        if len(kept) == RESULTS_MAX_TASKS:
+            break
+    return kept
 
 
 def format_results(items: list[dict], repo: Path | None = None,
@@ -1133,8 +1156,8 @@ def make_results_server(cfg: dict, port: int):
             except ValueError:
                 return self._send(400, {"error": "since must be a number"})
             now = time.time()
-            if since <= 0:
-                since = now - 24 * 3600
+            if since <= 0:  # first pull from this browser: only recent work, not the whole history
+                since = now - _int(cfg, "results_first_hours", 6) * 3600
             items = finished_since(cfg, since)
             self._send(200, {"now": now, "count": len(items), "text": format_results(items, _project_repo(cfg), _int(cfg, "results_diff_chars", RESULTS_PATCH_CHARS)),
                              "auto_paste": _truthy(cfg, "results_auto_paste"),
