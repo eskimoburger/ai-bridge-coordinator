@@ -317,3 +317,45 @@ def test_absolute_working_dir_lives_outside_bridge_root(tmp_path):
     summary = coord.scan_once(cfg)
     assert summary["runs"][0]["status"] == "done"
     assert (outside / "t" / "result.json").exists()
+
+
+# ------------------------------------------------------------------ extra inbox (Gemini web exports)
+
+def test_extra_inbox_imports_prefixed_files(tmp_path):
+    root = tmp_path / "MyDrive"
+    root.mkdir()
+    (root / "bridge-fix-add.md").write_text("แก้ add", encoding="utf-8")
+    (root / "notes.md").write_text("ไม่ใช่ใบงาน", encoding="utf-8")
+    (root / "bridge-report.docx").write_text("x", encoding="utf-8")
+    worker = _script(tmp_path, "w.py", "import pathlib, sys\npathlib.Path(sys.argv[1], 'a').write_text('x')\n")
+    cfg = _cfg(tmp_path, worker + " {outbox_dir}", extra_inbox=str(root))
+
+    summary = coord.scan_once(cfg)
+
+    assert summary["accepted"] == ["fix-add.md"], summary
+    assert not (root / "bridge-fix-add.md").exists()
+    assert (root / "notes.md").exists() and (root / "bridge-report.docx").exists()
+
+
+def test_extra_inbox_waits_for_settled_files(tmp_path):
+    root = tmp_path / "MyDrive"
+    root.mkdir()
+    (root / "bridge-new.md").write_text("เพิ่งเซฟ", encoding="utf-8")
+    cfg = _cfg(tmp_path, "true", extra_inbox=str(root), min_age_seconds=3600)
+    summary = coord.scan_once(cfg)
+    assert summary["runs"] == [] and (root / "bridge-new.md").exists()
+
+
+def test_extra_inbox_accepts_several_folders(tmp_path):
+    drive = tmp_path / "My Drive"
+    downloads = tmp_path / "Downloads" / "ai-bridge"
+    drive.mkdir()
+    downloads.mkdir(parents=True)
+    (drive / "bridge-from-drive.md").write_text("a", encoding="utf-8")
+    (downloads / "bridge-from-chrome.md").write_text("b", encoding="utf-8")
+    cfg = _cfg(tmp_path, "true", extra_inbox=f"{drive} | {downloads} | {tmp_path / 'missing'}")
+
+    imported = coord.import_extra_inbox(cfg)
+
+    assert sorted(imported) == ["from-chrome.md", "from-drive.md"], imported
+    assert not any(drive.iterdir()) and not any(downloads.iterdir())

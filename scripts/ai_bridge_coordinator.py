@@ -591,8 +591,44 @@ def _human_auth(cfg: dict, text: str) -> bool:
     return needs_human_auth(text)
 
 
+def _extra_inbox_dirs(cfg: dict) -> list[Path]:
+    """Folders listed in ``extra_inbox``; several may be separated by ``|``."""
+    raw = cfg.get("extra_inbox")
+    if not raw:
+        return []
+    return [Path(part.strip()).expanduser() for part in str(raw).split("|") if part.strip()]
+
+
+def import_extra_inbox(cfg: dict) -> list[str]:
+    """Move settled ``<prefix>*.md`` files from each ``extra_inbox`` folder into ``inbox/``.
+
+    For planners that can only save to a fixed place (e.g. Gemini on the web
+    exports to the root of My Drive, the Chrome extension saves into
+    ``~/Downloads/ai-bridge``), so tasks don't have to be moved by hand.
+    The prefix is stripped: ``bridge-fix-add.md`` becomes ``inbox/fix-add.md``.
+    """
+    prefix = str(cfg.get("extra_inbox_prefix", "bridge-") or "bridge-")
+    inbox = _dir(cfg, "inbox_dir", "inbox")
+    min_age = _int(cfg, "min_age_seconds", 0)
+    imported = []
+    for folder in _extra_inbox_dirs(cfg):
+        if not folder.is_dir():
+            continue
+        for src in sorted(folder.glob(f"{prefix}*.md")):
+            if not src.is_file() or ".sync-conflict" in src.name or not _is_settled(src, min_age):
+                continue
+            name = src.name[len(prefix):] or src.name
+            try:
+                dest = _move_to(src, inbox, name)
+            except OSError:
+                continue
+            imported.append(dest.name)
+    return imported
+
+
 def intake(cfg: dict, rejected: list, auth_required: list) -> list[Path]:
     """Screen every settled inbox task; return the clean ones (left in place)."""
+    import_extra_inbox(cfg)
     inbox = _dir(cfg, "inbox_dir", "inbox")
     approve = _dir(cfg, "approve_dir", "auth-queue")
     done = _dir(cfg, "done_dir", "done")

@@ -19,6 +19,13 @@ done_dir: done           # สำเนาใบงานพร้อมสถ�
 # ไฟล์ต้องนิ่งอย่างน้อยกี่วินาทีจึงจะหยิบ (กันหยิบไฟล์ที่ Drive ยังซิงก์ไม่เสร็จ)
 min_age_seconds: 10
 
+# (ไม่บังคับ) โฟลเดอร์รับใบงานเพิ่ม สำหรับ AI ที่เลือกโฟลเดอร์ปลายทางไม่ได้
+# เช่น Gemini บนเว็บ (บัญชี Workspace) export ไฟล์ไปหน้าแรก My Drive เสมอ
+# ระบบจะย้ายไฟล์ที่ขึ้นต้นด้วย prefix เข้า inbox/ ให้ (bridge-fix-add.md -> inbox/fix-add.md)
+# ใส่ได้หลายโฟลเดอร์ คั่นด้วย | เช่นรวมโฟลเดอร์ที่ Chrome extension (extension/) บันทึกไฟล์ลงด้วย
+# extra_inbox: ~/Library/CloudStorage/GoogleDrive-<บัญชี>/My Drive | ~/Downloads/ai-bridge
+extra_inbox_prefix: bridge-
+
 # ค่าเวลาและจำนวนงานขนาน
 poll_seconds: 20
 round_minutes: 25        # เวลาสูงสุดต่อ 1 งาน เกินแล้วฆ่าทั้ง process group
