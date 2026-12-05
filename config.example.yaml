@@ -45,11 +45,13 @@ approve_required: false
 
 # --- รันในคลังโค้ด (แนะนำ) ---
 # ถ้าตั้ง project_repo แต่ละงานจะได้ git worktree + branch ของตัวเอง (bridge/<ชื่องาน>)
-# งานรันใน worktree นั้น คลังหลักไม่ถูกแตะ และระบบไม่ลบ worktree/branch ให้เอง
+# งานรันใน worktree นั้น คลังหลักไม่ถูกแตะ ระบบไม่ลบ worktree/branch จนกว่าจะสั่ง --accept / --reject
 # ผลต่างทั้งหมด (รวมไฟล์ใหม่) ถูกเขียนเป็น outbox/<งาน>/changes.patch เป็นหลักฐาน
 # project_repo: ~/code/my-project
 worktree_base: HEAD
 branch_prefix: bridge/
+# งานที่ผ่าน verify ถูก commit ลง branch ให้ (ในเครื่อง ไม่ push) เพื่อให้ --accept / git merge ใช้ได้
+commit_on_done: true
 
 # ด่านตรวจผลจริง 0 โทเค็น: รันใน worktree หลังตัวทำเสร็จ ต้อง exit 0 จึงนับว่า done
 # verify_command: python -m pytest -q

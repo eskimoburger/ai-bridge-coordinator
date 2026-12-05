@@ -187,6 +187,9 @@ python scripts/ai_bridge_coordinator.py --once
 | `python scripts/ai_bridge_coordinator.py --selftest` | ทดสอบตัวเองแบบไม่แตะข้อมูลจริง |
 | `python scripts/ai_bridge_coordinator.py --once` | วนสแกนหนึ่งรอบแล้วจบ |
 | `python scripts/ai_bridge_coordinator.py --loop` | วนสแกนต่อเนื่องตาม `poll_seconds` |
+| `python scripts/ai_bridge_coordinator.py --pending` | ดู branch `bridge/*` ที่รอตรวจ |
+| `python scripts/ai_bridge_coordinator.py --accept <งาน>` | merge งานเข้าโปรเจกต์ แล้วลบ worktree + branch |
+| `python scripts/ai_bridge_coordinator.py --reject <งาน>` | ทิ้งงาน ลบ worktree + branch |
 | `python scripts/scan_secrets.py .` | สแกนทั้งโฟลเดอร์ก่อน push ขึ้นสาธารณะ |
 | `python scripts/vault_search.py คำค้น --vault .` | ค้นโน้ตด้วย SQLite Hybrid RRF (~0.08 วินาที) |
 
@@ -208,8 +211,18 @@ model: opencode/deepseek-v4.1-flash-free
 - ตัวทำรันใน worktree นั้น (`{repo_dir}`) — ไม่ต้องใส่ `-w` ให้ OpenCode
 - เสร็จแล้วระบบเขียน `outbox/<run-id>/changes.patch` (รวมไฟล์ใหม่ ไม่รวม `__pycache__`
   / `node_modules`) และ `git-status.txt` แล้วรัน `verify_command` ใน worktree
-- ระบบ **ไม่ลบ** worktree หรือ branch ให้เอง ตรวจแล้ว merge เองได้เลย เช่น
-  `git merge bridge/fix-add` แล้วค่อย `git worktree remove ...` เมื่อไม่ใช้แล้ว
+- งานที่ผ่าน (`done`) ถูก commit ลง branch `bridge/<run-id>` ให้อัตโนมัติ (commit ในเครื่อง
+  ไม่ push ตัวทำยังห้าม commit เอง) ปิดได้ด้วย `commit_on_done: false`
+- ระบบไม่ลบ worktree หรือ branch เอง จนกว่าคุณสั่งตรวจรับ:
+
+  ```bash
+  python3 scripts/ai_bridge_coordinator.py --pending          # ดูงานที่รอตรวจ
+  python3 scripts/ai_bridge_coordinator.py --accept fix-add   # merge เข้า branch ปัจจุบัน แล้วลบ worktree + branch
+  python3 scripts/ai_bridge_coordinator.py --reject fix-add   # ทิ้งงาน ลบ worktree + branch
+  ```
+
+  `--accept` ไม่ยอมทำงานถ้าคลังหลักมีไฟล์แก้ค้าง และถ้า merge ชน จะยกเลิกทั้งหมด
+  ปล่อย branch ไว้ให้แก้เอง งานรุ่นเก่าที่ยังไม่ถูก commit จะถูก commit ให้ก่อน merge
 - ใช้พาธเต็มของ `opencode` เพราะคำสั่งรันผ่าน `/bin/sh` จึงไม่เห็น alias ใน `.zshrc`
 
 ทดสอบจริง (OpenCode 2.4.5 + `deepseek-v4.1-flash-free`): ใบงานภาษาไทย "แก้บั๊ก add ให้เทสต์ผ่าน"
@@ -359,7 +372,7 @@ AiPASS (Gemini Enterprise ที่ `vertexaisearch.cloud.google`) export ไฟ
   `interrupted` ใน `done/` (ไม่ถูกนำกลับเข้าคิวเอง) ถ้าเครื่องดับหรือโดน `kill -9`
   เลนที่ไม่มี `result.json` จะถูกรายงานเป็น `stale` ตอนเริ่มรอบถัดไป
 - `worker_command` ที่มีคำสั่งทำลายไฟล์จะไม่ถูกรัน และโค้ด **ไม่ลบไฟล์ถาวร**
-  (ใช้การย้าย/คัดลอกไป `done/` และไม่ลบ worktree/branch)
+  (ใช้การย้าย/คัดลอกไป `done/` และลบ worktree/branch เฉพาะเมื่อสั่ง `--accept` / `--reject`)
 - รัน `python scripts/scan_secrets.py .` ก่อน `git push` ขึ้นคลังสาธารณะ
   ให้ผลเป็น `OK: no secrets found` ทุกครั้ง
 - อย่า commit `config.yaml` (มีใน `.gitignore` แล้ว) — ให้ commit เฉพาะ

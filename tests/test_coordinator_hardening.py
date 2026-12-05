@@ -368,3 +368,96 @@ def test_bridge_json_is_not_rewritten_when_unchanged(tmp_path):
     os.utime(manifest, (1, 1))  # pretend it was written long ago
     coord.ensure_bridge_link(cfg)
     assert manifest.stat().st_mtime == 1, "unchanged bridge.json must not be rewritten (Drive re-uploads it)"
+
+
+# ------------------------------------------------------------------ review: commit on done, accept / reject
+
+def _git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True).stdout
+
+
+def _done_task(tmp_path, name="fix-add"):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _fixer(tmp_path, fix=True), project_repo=str(repo),
+               working_dir=str(tmp_path / "work"),
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / f"{name}.md").write_text("# Fix add\n\nแก้ add ให้ถูก", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    return repo, cfg, run
+
+
+def test_done_task_is_committed_on_its_branch(tmp_path):
+    repo, _cfg_, run = _done_task(tmp_path)
+    assert run["status"] == "done" and run["git"]["commit"]
+    log = _git_out(repo, "log", "--format=%s", "-1", "bridge/fix-add")
+    assert log.strip() == "bridge(fix-add): Fix add"
+    shown = _git_out(repo, "show", "bridge/fix-add:app.py")
+    assert "a + b" in shown
+    assert "__pycache__" not in _git_out(repo, "show", "--stat", "bridge/fix-add")
+
+
+def test_verify_failed_task_is_not_committed(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _fixer(tmp_path, fix=False), project_repo=str(repo),
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / "a.md").write_text("งาน A", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "verify-failed" and "commit" not in run["git"]
+    assert _git_out(repo, "rev-list", "--count", "main..bridge/a").strip() == "0"
+
+
+def test_accept_merges_and_cleans_up(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    assert [r["branch"] for r in coord.pending_tasks(cfg)] == ["bridge/fix-add"]
+
+    msg = coord.accept_task(cfg, "fix-add")
+
+    assert "merged bridge/fix-add" in msg
+    assert "a + b" in (repo / "app.py").read_text(encoding="utf-8")
+    assert "bridge/fix-add" not in _git_out(repo, "branch", "--list", "bridge/*")
+    assert not (tmp_path / "work" / "fix-add").exists()
+    assert coord.pending_tasks(cfg) == []
+
+
+def test_accept_commits_legacy_uncommitted_worktree(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    # simulate a task finished before commit_on_done existed: undo the commit, keep the files
+    tree = tmp_path / "work" / "fix-add" / "repo"
+    subprocess.run(["git", "reset", "-q", "--soft", "HEAD~1"], cwd=tree, check=True)
+    subprocess.run(["git", "reset", "-q"], cwd=tree, check=True)
+    assert coord.pending_tasks(cfg)[0]["uncommitted"] is True
+
+    coord.accept_task(cfg, "fix-add")
+
+    assert "a + b" in (repo / "app.py").read_text(encoding="utf-8")
+
+
+def test_accept_conflict_aborts_and_keeps_branch(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    (repo / "app.py").write_text("def add(a, b):\n    return b + a  # changed on main\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "main change"], cwd=repo, check=True)
+
+    with pytest.raises(RuntimeError, match="conflicts"):
+        coord.accept_task(cfg, "fix-add")
+
+    assert "changed on main" in (repo / "app.py").read_text(encoding="utf-8")
+    assert _git_out(repo, "status", "--porcelain").strip() == ""
+    assert "bridge/fix-add" in _git_out(repo, "branch", "--list", "bridge/*")
+
+
+def test_accept_refuses_dirty_main_checkout(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    (repo / "app.py").write_text("# local edit\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="uncommitted"):
+        coord.accept_task(cfg, "fix-add")
+    assert "bridge/fix-add" in _git_out(repo, "branch", "--list", "bridge/*")
+
+
+def test_reject_removes_branch_and_worktree(tmp_path):
+    repo, cfg, run = _done_task(tmp_path)
+    coord.reject_task(cfg, "fix-add")
+    assert "a - b" in (repo / "app.py").read_text(encoding="utf-8")
+    assert "bridge/fix-add" not in _git_out(repo, "branch", "--list", "bridge/*")
+    assert not (tmp_path / "work" / "fix-add").exists()
+    with pytest.raises(RuntimeError, match="no branch"):
+        coord.reject_task(cfg, "fix-add")

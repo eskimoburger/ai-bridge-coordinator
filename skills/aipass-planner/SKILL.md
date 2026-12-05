@@ -1,7 +1,7 @@
 ---
 name: aipass-planner
 description: Break a coding request into small task files (bridge-<name>.md) for the AI-Bridge, which runs OpenCode on the user's home computer, and summarize the results that come back. Use for ANY request to write, add, fix or change code in a project (including Thai requests such as เพิ่มฟังก์ชัน, แก้บั๊ก, สั่งงาน, ส่งให้เครื่องที่บ้าน), and when the user asks about the result of a bridge task (done/, outbox/, changes.patch).
-version: 1.3
+version: 1.4
 ---
 
 # AI-Bridge Planner
@@ -91,5 +91,7 @@ If you can read Google Drive, read `AI-Bridge/done/` and `AI-Bridge/outbox/<name
   worrying.
 - For a task that did not pass, issue a new task with a new name, such as
   `bridge-fix-login-redirect-v2.md`.
-- Never claim anything was merged. Suggest `git merge bridge/<name>` for the user to run
-  after reviewing the patch.
+- Never claim anything was merged. A passing task is committed on branch `bridge/<name>`.
+  Tell the user to review `changes.patch`, then run
+  `python3 scripts/ai_bridge_coordinator.py --accept <name>` (merge and clean up) or
+  `--reject <name>` (discard) on the home computer.

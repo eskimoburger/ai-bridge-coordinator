@@ -459,6 +459,36 @@ def collect_git_evidence(worktree: Path, base_sha: str, outbox: Path, scratch: P
     return info
 
 
+def _task_title(task_file: Path, fallback: str) -> str:
+    try:
+        for line in task_file.read_text(encoding="utf-8").splitlines():
+            if line.startswith("# "):
+                return line[2:].strip()[:72] or fallback
+    except OSError:
+        pass
+    return fallback
+
+
+def commit_task(worktree: Path, task_id: str, title: str) -> str | None:
+    """Commit everything the worker left in ``worktree`` onto its bridge branch.
+
+    Local commit only (never pushed), so ``git merge <branch>`` brings the work in.
+    The worker itself is still told not to commit. Returns the new SHA, or None
+    when there was nothing to commit.
+    """
+    _git(["add", "-A", "--", ".", *EVIDENCE_EXCLUDES], worktree)
+    if _git(["diff", "--cached", "--quiet"], worktree).returncode == 0:
+        return None
+    identity = []
+    if not _git(["config", "user.email"], worktree).stdout.strip():
+        identity = ["-c", "user.name=AI-Bridge", "-c", "user.email=ai-bridge@localhost"]
+    message = f"bridge({task_id}): {title}"
+    done = _git([*identity, "commit", "--no-verify", "-q", "-m", message], worktree)
+    if done.returncode != 0:
+        raise RuntimeError(f"git commit failed: {done.stderr.strip()}")
+    return _git(["rev-parse", "HEAD"], worktree).stdout.strip()
+
+
 # --------------------------------------------------------------------------- one lane
 
 def _files_in(folder: Path) -> list[str]:
@@ -575,6 +605,10 @@ def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
             result["status"] = "verify-failed"
             result["error"] = "verify_command did not pass"
             return
+    if worktree is not None and str(cfg.get("commit_on_done", True)).lower() not in ("false", "0", "no"):
+        sha = commit_task(cwd, run_id, _task_title(task_file, run_id))
+        if sha:
+            result["git"]["commit"] = sha[:12]
     result["status"] = "done"
 
 
@@ -746,6 +780,85 @@ def scan_once(cfg: dict, quiet: bool = False) -> dict:
     return summary
 
 
+# --------------------------------------------------------------------------- review
+
+def _worktrees(repo: Path) -> dict[str, Path]:
+    """branch name -> worktree path, from ``git worktree list --porcelain``."""
+    out, found, path = _git(["worktree", "list", "--porcelain"], repo).stdout, {}, None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[len("worktree "):])
+        elif line.startswith("branch refs/heads/") and path is not None:
+            found[line[len("branch refs/heads/"):]] = path
+    return found
+
+
+def _review_target(cfg: dict, task_id: str) -> tuple[Path, str, Path | None]:
+    repo = _project_repo(cfg)
+    if repo is None:
+        raise RuntimeError("project_repo is not set in config.yaml")
+    prefix = str(cfg.get("branch_prefix", "bridge/") or "bridge/")
+    branch = task_id if task_id.startswith(prefix) else f"{prefix}{task_id}"
+    if not _branch_exists(repo, branch):
+        raise RuntimeError(f"no branch {branch} in {repo}")
+    return repo, branch, _worktrees(repo).get(branch)
+
+
+def _cleanup(cfg: dict, repo: Path, branch: str, worktree: Path | None, force: bool) -> None:
+    if worktree is not None:
+        _git(["worktree", "remove", "--force", str(worktree)], repo)
+        lane = worktree.parent
+        work_root = _dir(cfg, "working_dir", "working").resolve()
+        if worktree.name == "repo" and lane.resolve().parent == work_root and lane.is_dir():
+            shutil.rmtree(lane, ignore_errors=True)
+    _git(["worktree", "prune"], repo)
+    _git(["branch", "-D" if force else "-d", branch], repo)
+
+
+def accept_task(cfg: dict, task_id: str) -> str:
+    """Merge a bridge branch into the project's current branch, then remove it."""
+    repo, branch, worktree = _review_target(cfg, task_id)
+    if worktree is not None and worktree.is_dir():
+        commit_task(worktree, branch.rsplit("/", 1)[-1], _task_title(worktree.parent / "task.md", branch))
+    if _git(["diff", "--quiet", "HEAD"], repo).returncode != 0:
+        raise RuntimeError(f"{repo} has uncommitted changes; commit or stash them first")
+    merged = _git(["merge", "--no-ff", "--no-edit", "-m", f"Merge {branch}", branch], repo)
+    if merged.returncode != 0:
+        _git(["merge", "--abort"], repo)
+        raise RuntimeError(f"merge of {branch} conflicts; nothing changed. Resolve by hand:\n"
+                           f"  cd {repo} && git merge {branch}")
+    _cleanup(cfg, repo, branch, worktree, force=False)
+    return f"merged {branch} into {_git(['branch', '--show-current'], repo).stdout.strip()} and removed it"
+
+
+def reject_task(cfg: dict, task_id: str) -> str:
+    """Throw a bridge branch away: remove its worktree, lane folder and branch."""
+    repo, branch, worktree = _review_target(cfg, task_id)
+    _cleanup(cfg, repo, branch, worktree, force=True)
+    return f"removed {branch}"
+
+
+def pending_tasks(cfg: dict) -> list[dict]:
+    repo = _project_repo(cfg)
+    if repo is None:
+        return []
+    prefix = str(cfg.get("branch_prefix", "bridge/") or "bridge/")
+    trees = _worktrees(repo)
+    rows = []
+    for branch in _git(["for-each-ref", "--format=%(refname:short)", f"refs/heads/{prefix}"], repo).stdout.split():
+        tree = trees.get(branch)
+        ahead = _git(["rev-list", "--count", f"HEAD..{branch}"], repo).stdout.strip()
+        dirty = bool(tree and tree.is_dir() and _git(["status", "--porcelain"], tree).stdout.strip())
+        status = "?"
+        if tree is not None and (tree.parent / "result.json").exists():
+            try:
+                status = json.loads((tree.parent / "result.json").read_text(encoding="utf-8"))["status"]
+            except (OSError, ValueError, KeyError):
+                pass
+        rows.append({"branch": branch, "status": status, "commits": int(ahead or 0), "uncommitted": dirty})
+    return rows
+
+
 # --------------------------------------------------------------------------- selftest
 
 def _write_selftest_worker(tmp: Path) -> Path:
@@ -810,6 +923,9 @@ def main() -> int:
     group.add_argument("--selftest", action="store_true")
     group.add_argument("--once", action="store_true")
     group.add_argument("--loop", action="store_true")
+    group.add_argument("--pending", action="store_true", help="list bridge branches waiting for review")
+    group.add_argument("--accept", metavar="TASK", help="merge bridge/TASK into the project, then remove it")
+    group.add_argument("--reject", metavar="TASK", help="delete bridge/TASK and its worktree")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     args = parser.parse_args()
 
@@ -822,6 +938,21 @@ def main() -> int:
         print(f"config not found: {cfg_path} (copy config.example.yaml -> config.yaml)")
         return 2
     cfg = load_config(cfg_path)
+    if args.pending or args.accept or args.reject:
+        try:
+            if args.pending:
+                rows = pending_tasks(cfg)
+                for r in rows:
+                    extra = " +uncommitted" if r["uncommitted"] else ""
+                    print(f"{r['branch']:40s} {r['status']:14s} commits={r['commits']}{extra}")
+                if not rows:
+                    print("nothing pending")
+            else:
+                print(accept_task(cfg, args.accept) if args.accept else reject_task(cfg, args.reject))
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return 0
     print(f"bridge_root = {_root(cfg)}")
     repo = _project_repo(cfg)
     if repo is not None and (
