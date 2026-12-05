@@ -815,9 +815,27 @@ def _cleanup(cfg: dict, repo: Path, branch: str, worktree: Path | None, force: b
     _git(["branch", "-D" if force else "-d", branch], repo)
 
 
-def accept_task(cfg: dict, task_id: str) -> str:
-    """Merge a bridge branch into the project's current branch, then remove it."""
+def _lane_status(worktree: Path | None) -> str | None:
+    if worktree is None:
+        return None
+    try:
+        return json.loads((worktree.parent / "result.json").read_text(encoding="utf-8"))["status"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def accept_task(cfg: dict, task_id: str, force: bool = False) -> str:
+    """Merge a bridge branch into the project's current branch, then remove it.
+
+    Only tasks whose lane finished ``done`` are merged; anything else (for
+    example ``verify-failed``) needs ``force`` so failing work is never merged
+    by accident.
+    """
     repo, branch, worktree = _review_target(cfg, task_id)
+    status = _lane_status(worktree)
+    if status is not None and status != "done" and not force:
+        raise RuntimeError(f"{branch} finished as {status!r}, not 'done'; "
+                           f"use --reject, or --accept with --force to merge it anyway")
     if worktree is not None and worktree.is_dir():
         commit_task(worktree, branch.rsplit("/", 1)[-1], _task_title(worktree.parent / "task.md", branch))
     if _git(["diff", "--quiet", "HEAD"], repo).returncode != 0:
@@ -849,12 +867,7 @@ def pending_tasks(cfg: dict) -> list[dict]:
         tree = trees.get(branch)
         ahead = _git(["rev-list", "--count", f"HEAD..{branch}"], repo).stdout.strip()
         dirty = bool(tree and tree.is_dir() and _git(["status", "--porcelain"], tree).stdout.strip())
-        status = "?"
-        if tree is not None and (tree.parent / "result.json").exists():
-            try:
-                status = json.loads((tree.parent / "result.json").read_text(encoding="utf-8"))["status"]
-            except (OSError, ValueError, KeyError):
-                pass
+        status = _lane_status(tree) or "?"
         rows.append({"branch": branch, "status": status, "commits": int(ahead or 0), "uncommitted": dirty})
     return rows
 
@@ -926,6 +939,7 @@ def main() -> int:
     group.add_argument("--pending", action="store_true", help="list bridge branches waiting for review")
     group.add_argument("--accept", metavar="TASK", help="merge bridge/TASK into the project, then remove it")
     group.add_argument("--reject", metavar="TASK", help="delete bridge/TASK and its worktree")
+    parser.add_argument("--force", action="store_true", help="with --accept: merge even if the task did not finish 'done'")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     args = parser.parse_args()
 
@@ -948,7 +962,7 @@ def main() -> int:
                 if not rows:
                     print("nothing pending")
             else:
-                print(accept_task(cfg, args.accept) if args.accept else reject_task(cfg, args.reject))
+                print(accept_task(cfg, args.accept, force=args.force) if args.accept else reject_task(cfg, args.reject))
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

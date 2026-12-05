@@ -221,7 +221,7 @@ model: opencode/deepseek-v4.1-flash-free
   python3 scripts/ai_bridge_coordinator.py --reject fix-add   # ทิ้งงาน ลบ worktree + branch
   ```
 
-  `--accept` ไม่ยอมทำงานถ้าคลังหลักมีไฟล์แก้ค้าง และถ้า merge ชน จะยกเลิกทั้งหมด
+  `--accept` รับเฉพาะงานสถานะ `done` (งานอื่นต้องเติม `--force`) ไม่ยอมทำงานถ้าคลังหลักมีไฟล์แก้ค้าง และถ้า merge ชน จะยกเลิกทั้งหมด
   ปล่อย branch ไว้ให้แก้เอง งานรุ่นเก่าที่ยังไม่ถูก commit จะถูก commit ให้ก่อน merge
 - ใช้พาธเต็มของ `opencode` เพราะคำสั่งรันผ่าน `/bin/sh` จึงไม่เห็น alias ใน `.zshrc`
 

@@ -461,3 +461,19 @@ def test_reject_removes_branch_and_worktree(tmp_path):
     assert not (tmp_path / "work" / "fix-add").exists()
     with pytest.raises(RuntimeError, match="no branch"):
         coord.reject_task(cfg, "fix-add")
+
+
+def test_accept_refuses_task_that_did_not_pass(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _fixer(tmp_path, fix=False), project_repo=str(repo),
+               working_dir=str(tmp_path / "work"),
+               verify_command=f"{PY} -m pytest -q -p no:cacheprovider")
+    (_inbox(cfg) / "broken.md").write_text("งานที่เทสต์ไม่ผ่าน", encoding="utf-8")
+    assert coord.scan_once(cfg)["runs"][0]["status"] == "verify-failed"
+
+    with pytest.raises(RuntimeError, match="verify-failed"):
+        coord.accept_task(cfg, "broken")
+    assert _git_out(repo, "log", "--oneline").count("\n") == 1  # main untouched
+
+    coord.accept_task(cfg, "broken", force=True)  # explicit override still possible
+    assert (repo / "NOTES.md").exists()
