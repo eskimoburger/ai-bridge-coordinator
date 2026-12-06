@@ -808,6 +808,52 @@ def import_extra_inbox(cfg: dict) -> list[str]:
     return imported
 
 
+SF_DATALESS = 0x40000000  # macOS: a cloud placeholder whose content is not on this computer yet
+_UNREADABLE: set[str] = set()  # inbox files already reported as unreadable (report once each)
+NOT_DOWNLOADED = ("Google Drive could not download it to this computer; check that the Google Drive app "
+                  "is signed in and online, or set the AI-Bridge folder to Available offline")
+
+
+def allow_cloud_downloads() -> bool:
+    """Let this process read cloud placeholders (Google Drive "online only" files).
+
+    macOS starts launchd jobs with dataless-file materialization off, so reading a task file
+    that Google Drive has not downloaded yet fails with EDEADLK instead of downloading it.
+    Turning the process policy on makes such a read wait for the download, like Finder does.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        # IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_ON
+        return libc.setiopolicy_np(3, 0, 2) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def _dataless(path: Path) -> bool:
+    try:
+        return bool(getattr(path.lstat(), "st_flags", 0) & SF_DATALESS)
+    except OSError:
+        return False
+
+
+def _report_unreadable(cfg: dict, task: Path, exc: OSError) -> None:
+    """Say once, in the log and as a notification, why an inbox task cannot be read."""
+    if task.name in _UNREADABLE or not task.exists():
+        return
+    _UNREADABLE.add(task.name)
+    if _dataless(task):
+        print(f"warning: cannot read {task.name}: {NOT_DOWNLOADED}", file=sys.stderr)
+        _send_all(cfg, _channels(cfg), "AI-Bridge: ใบงานยังไม่ถูกดาวน์โหลด",
+                  f"{task.stem} อยู่ใน Google Drive แต่โหลดลงเครื่องไม่ได้ สะพานจึงอ่านไม่ได้ "
+                  "เช็กว่าแอป Google Drive ล็อกอินและต่อเน็ตอยู่ หรือคลิกขวาโฟลเดอร์ AI-Bridge "
+                  "ใน Finder แล้วเลือก Available offline")
+    else:
+        print(f"warning: cannot read {task.name}: {exc.strerror or exc}", file=sys.stderr)
+
+
 def intake(cfg: dict, rejected: list, auth_required: list) -> list[Path]:
     """Screen every settled inbox task; return the clean ones (left in place)."""
     import_extra_inbox(cfg)
@@ -821,8 +867,13 @@ def intake(cfg: dict, rejected: list, auth_required: list) -> list[Path]:
             continue
         if not _is_settled(task, min_age):
             continue
-        try:  # a synced folder can rename/remove files under us
+        try:
             text = task.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:  # renamed/removed under us, or a cloud placeholder we may not download
+            _report_unreadable(cfg, task, exc)
+            continue
+        _UNREADABLE.discard(task.name)
+        try:  # a synced folder can rename/remove files under us
             secrets = find_secrets(task.name + "\n" + text)
             danger = find_dangerous(task.name + "\n" + text)
             if secrets or danger:
@@ -1530,7 +1581,12 @@ def status_text(cfg: dict, running: list[dict] | None = None, now: float | None 
     for name in _names(inbox):
         lanes_now = running if running is not None else lanes  # --status: the lanes on disk
         block = _blocking_lane(task_files(inbox / f"{name}.md"), lanes_now) if _overlap_guard(cfg) else None
-        queued.append(f"{name} (waits for {block[0]}, which also changes {', '.join(block[1])})" if block else name)
+        if _dataless(inbox / f"{name}.md"):
+            queued.append(f"{name} (stuck: {NOT_DOWNLOADED})")
+        elif block:
+            queued.append(f"{name} (waits for {block[0]}, which also changes {', '.join(block[1])})")
+        else:
+            queued.append(name)
     out.append("- Queued in the inbox: " + (", ".join(queued) or "nothing"))
     waiting = _names(_dir(cfg, "approve_dir", "auth-queue"))
     out.append("- Waiting for a person to do by hand (auth-queue): " + (", ".join(waiting) or "nothing"))
@@ -1921,6 +1977,23 @@ def worker_tool(worker_command: str) -> str | None:
     return words[i] if i < len(words) else None
 
 
+PROTECTED_DIRS = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage")
+
+
+def protected_skill_links(skills_dir: Path | None = None, home: Path | None = None) -> list[tuple[str, str]]:
+    """agy skills that link into folders macOS hides from launchd jobs (agy hangs reading them)."""
+    home = home or Path.home()
+    skills_dir = skills_dir or home / ".gemini" / "config" / "skills"
+    found = []
+    for link in sorted(skills_dir.iterdir()) if skills_dir.is_dir() else []:
+        if not link.is_symlink():
+            continue
+        target = Path(os.path.abspath(link.parent / os.readlink(link)))
+        if any(target == home / d or home / d in target.parents for d in PROTECTED_DIRS):
+            found.append((link.name, _home_short(target)))
+    return found
+
+
 def find_launchd_job(config_path: Path, agents_dir: Path | None = None) -> dict | None:
     """The LaunchAgent that runs this coordinator with this config, if any (macOS)."""
     agents_dir = agents_dir or Path.home() / "Library" / "LaunchAgents"
@@ -2102,6 +2175,10 @@ def run_init(cfg_path: Path, project: str, setup_cmd: str | None = None, verify_
     for item in missing:
         where = f" (เจอที่ {_home_short(Path(item['dir']))} ในเทอร์มินัลนี้)" if item["dir"] else " (ไม่เจอในเครื่องนี้เลย ต้องติดตั้งก่อน)"
         print(f"   หาไม่เจอ: {item['tool']}{where}")
+    if job is not None and worker and Path(worker).name in ("agy", "agy_worker.sh"):
+        for name, target in protected_skill_links():
+            print(f"   เตือน: skill {name} ของ agy ลิงก์ไป {target} ซึ่ง macOS ไม่ให้ launchd อ่าน "
+                  "agy จะค้าง ให้ย้ายไปไว้นอก Desktop/Documents/Downloads/iCloud/Drive")
     add_dirs = list(dict.fromkeys(m["dir"] for m in missing if m["dir"]))
     if job is not None and add_dirs:
         new_path = env["PATH"] + ":" + ":".join(add_dirs)
@@ -2355,6 +2432,7 @@ def main() -> int:
 
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _on_sigterm)
+    allow_cloud_downloads()
     try:
         if args.once:
             scan_once(cfg)

@@ -943,8 +943,18 @@ def test_agy_worker_passes_the_task_and_model_to_agy(tmp_path):
     assert "<-p>" in out and "## Goal\nfix it" in out and "Do not commit, push" in out
     assert "<--model>\n<gemini-4-hydrogen-high>" in out and "<--mode>\n<auto>" in out
 
-    no_model = subprocess.run([str(script), str(task)], capture_output=True, text=True, env=env, check=True).stdout
+    # headless agy silently refuses unlisted shell commands, so the script passes session rules
+    settings = json.loads(out.split("<--settings>\n<", 1)[1].split(">\n", 1)[0])
+    rules = settings["permissions"]
+    assert "command(go)" in rules["allow"] and "command(git status)" in rules["allow"]
+    assert "command(git push)" in rules["deny"] and "command(git commit)" in rules["deny"]
+    assert "" not in rules["allow"] + rules["deny"]
+
+    no_model = subprocess.run([str(script), str(task)], capture_output=True, text=True,
+                              env=dict(env, AGY_ALLOW='command(cargo) ; command(say "hi")'), check=True).stdout
     assert "--model" not in no_model
+    extra = json.loads(no_model.split("<--settings>\n<", 1)[1].split(">\n", 1)[0])["permissions"]["allow"]
+    assert extra[-2:] == ["command(cargo)", 'command(say "hi")']
 
     missing = subprocess.run([str(script), str(task)], capture_output=True, text=True,
                              env=dict(os.environ, AGY=str(tmp_path / "nope")))

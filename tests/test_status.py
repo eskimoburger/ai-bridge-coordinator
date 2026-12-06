@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import ai_bridge_coordinator as coord  # noqa: E402
@@ -257,3 +259,59 @@ def test_watch_drive_can_leave_the_app_alone(monkeypatch):
     coord.watch_drive({"drive_auto_open": "false"}, {}, now=1000)
     assert fake["opens"] == []
     assert len(fake["sent"]) == 1 and "ลองเปิด" not in fake["sent"][0]
+
+
+def test_a_cloud_placeholder_the_bridge_cannot_read_is_reported_once(tmp_path, monkeypatch, capsys):
+    cfg = {"bridge_root": str(tmp_path / "bridge")}
+    coord.ensure_tree(cfg)
+    task = Path(cfg["bridge_root"]) / "inbox" / "fix-it.md"
+    task.write_text("# Fix it\n\n## Relevant files\n- app.py\n", encoding="utf-8")
+    real_read = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == "fix-it.md":
+            raise PermissionError(1, "Operation not permitted")
+        return real_read(self, *args, **kwargs)
+
+    sent = []
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(coord, "_dataless", lambda path: path.name == "fix-it.md")
+    monkeypatch.setattr(coord, "_send_all", lambda cfg, ch, title, msg: sent.append(msg) or 1)
+    monkeypatch.setattr(coord, "_UNREADABLE", set())
+
+    assert coord.intake(cfg, [], []) == []
+    assert coord.intake(cfg, [], []) == []
+    assert task.exists()  # left in the inbox for when it can be read
+    assert len(sent) == 1 and "Available offline" in sent[0]
+    assert capsys.readouterr().err.count("Available offline") == 1
+    assert "- Queued in the inbox: fix-it (stuck: Google Drive could not download it" in coord.status_text(cfg, [])
+
+    monkeypatch.setattr(Path, "read_text", real_read)  # downloaded now
+    monkeypatch.setattr(coord, "_dataless", lambda path: False)
+    assert coord.intake(cfg, [], []) == [task]
+    assert "fix-it.md" not in coord._UNREADABLE
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+def test_the_bridge_asks_macos_to_download_cloud_placeholders():
+    # launchd jobs start with dataless-file materialization off (reads fail with EDEADLK)
+    code = ("import ctypes, sys; sys.path.insert(0, 'scripts'); import ai_bridge_coordinator as c; "
+            "libc = ctypes.CDLL(None); assert c.allow_cloud_downloads(); print(libc.getiopolicy_np(3, 0))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=Path(__file__).resolve().parents[1], timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "2"  # IOPOL_MATERIALIZE_DATALESS_FILES_ON
+
+
+def test_agy_skills_that_link_into_protected_folders_are_found(tmp_path):
+    home = tmp_path / "home"
+    skills = home / ".gemini" / "config" / "skills"
+    skills.mkdir(parents=True)
+    for d in ("Desktop/proj/svg", ".agents/skills/ok", "Library/CloudStorage/drive/x"):
+        (home / d).mkdir(parents=True)
+    (skills / "svg").symlink_to(home / "Desktop/proj/svg")
+    (skills / "ok").symlink_to("../../../.agents/skills/ok")
+    (skills / "drive").symlink_to(home / "Library/CloudStorage/drive/x")
+    (skills / "plain").mkdir()
+    found = coord.protected_skill_links(skills, home)
+    assert [name for name, _ in found] == ["drive", "svg"]
