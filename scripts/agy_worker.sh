@@ -25,6 +25,19 @@ if [ ! -x "$agy" ]; then
   exit 127
 fi
 
+# Quota used up: stop now (exit 75) instead of letting agy fail slowly, so the bridge can hand the
+# task to fallback_worker_command. Skipped when `agy usage` fails or prints something unexpected.
+case "$model" in
+  claude*|gpt*|GPT*) pool="Claude and GPT" ;;
+  *) pool="Gemini" ;;
+esac
+spent=$("$agy" usage 2>/dev/null </dev/null | awk -F '\t' -v pool="$pool" \
+  'index($1, pool) == 1 && $3 == "0%" { print $2 " (resets " $4 ")"; exit }') || spent=""
+if [ -n "$spent" ]; then
+  echo "agy_worker: agy quota used up: $pool models, $spent" >&2
+  exit 75
+fi
+
 allow="command(ls);command(cat);command(head);command(tail);command(wc);command(grep);command(rg)
 command(find);command(sort);command(diff);command(pwd)
 command(git status);command(git diff);command(git log);command(git show);command(git ls-files);command(git grep)

@@ -630,6 +630,32 @@ def retry_prompt(task_file: Path, verify_log: Path, attempt: int) -> str:
     )
 
 
+_FALLBACK_NOTICE = {"at": 0.0}  # last time the user was told the fallback worker took over
+FALLBACK_NOTICE_SECONDS = 3600
+
+
+def _switch_to_fallback(cfg: dict, run_id: str, work_dir: Path, outbox: Path, worktree: dict | None,
+                        why: str) -> None:
+    """Undo whatever the failed main worker left behind, log the switch and tell the user."""
+    if worktree is not None:
+        path = Path(worktree["path"])
+        _git(["reset", "--hard", worktree["base"]], path)
+        _git(["clean", "-fd"], path)  # keeps ignored files such as node_modules from setup_command
+    shutil.rmtree(outbox, ignore_errors=True)
+    outbox.mkdir(exist_ok=True)
+    with open(work_dir / "run.log", "a", encoding="utf-8") as log:
+        log.write(f"\n[coordinator] main worker failed ({why}); starting over with fallback_worker_command\n\n")
+    print(f"warning: {run_id}: main worker failed ({why}); using the fallback worker", file=sys.stderr)
+    with _LIVE_LOCK:
+        due = time.time() - _FALLBACK_NOTICE["at"] >= FALLBACK_NOTICE_SECONDS
+        if due:
+            _FALLBACK_NOTICE["at"] = time.time()
+    if due:
+        _send_all(cfg, _channels(cfg), "AI-Bridge: ใช้ตัวทำสำรอง",
+                  f"ตัวทำหลักทำ {run_id} ไม่ได้ ({why}) สะพานจึงใช้ตัวทำสำรองแทน "
+                  "เช็กโควตาหรือการล็อกอินของตัวทำหลัก (เช่น agy usage) งานจากตัวทำสำรองจะรอคุณตรวจก่อน merge")
+
+
 def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
     run_id = result["task_id"]
     task_file = work_dir / "task.md"
@@ -643,6 +669,11 @@ def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
     if find_dangerous(raw_cmd):
         result["status"] = "rejected"
         result["error"] = "worker_command contains a destructive instruction"
+        return
+    raw_fallback = str(cfg.get("fallback_worker_command", "") or "").strip()
+    if raw_fallback and find_dangerous(raw_fallback):
+        result["status"] = "rejected"
+        result["error"] = "fallback_worker_command contains a destructive instruction"
         return
     raw_setup = str(cfg.get("setup_command", "") or "").strip()
     if raw_setup and find_dangerous(raw_setup):
@@ -707,6 +738,21 @@ def _run_task(result: dict, work_dir: Path, cfg: dict) -> None:
             result["status"] = "timeout"
             result["error"] = f"killed after {timeout}s"
             return
+        why = f"exit code {rc}" if rc != 0 else ("" if evidence else "no outbox files and no repo changes")
+        if why and raw_fallback and "fallback" not in result:
+            # The main worker could not do the task at all (crashed, quota used up, refused every
+            # tool, ...): start the task over with the fallback worker, from a clean checkout.
+            result["fallback"] = {"reason": f"main worker failed ({why})", "main_command": cmd}
+            _switch_to_fallback(cfg, run_id, work_dir, outbox, worktree, why)
+            raw_cmd = raw_fallback
+            values["model"] = cfg.get("fallback_model", cfg.get("model", ""))
+            values["task_file"] = task_file
+            env.update({"BRIDGE_MODEL": str(values["model"]), "BRIDGE_TASK_FILE": str(task_file)})
+            cmd = fill_placeholders(raw_cmd, values)
+            result["command"] = cmd
+            result.pop("verify_history", None)
+            attempt = 0
+            continue
         if rc != 0:
             result["error"] = f"exit code {rc}"
             return
@@ -1015,6 +1061,8 @@ def auto_accept(cfg: dict, run: dict) -> None:
         return
     if not problem and run.get("test_guard"):
         problem = "the diff weakens tests (" + "; ".join(run["test_guard"]) + ")"
+    if not problem and run.get("fallback") and not _truthy(cfg, "fallback_auto_accept"):
+        problem = "the fallback worker did it (" + run["fallback"]["reason"] + ")"
     if problem:
         run["auto_accept"] = {"skipped": problem}
         return
@@ -1348,6 +1396,9 @@ def format_results(items: list[dict], repo: Path | None = None,
         attempts = result.get("attempts")
         if attempts and attempts > 1:
             line += f" Attempts: {attempts} (the bridge fed failing test output back to the worker)."
+        if result.get("fallback"):
+            line += (f" NOTE: done by the FALLBACK worker because the {result['fallback']['reason']}; "
+                     "review it with extra care.")
         if status in ("error", "failed") and result.get("error"):
             line += f" Detail: {result['error']}."
         if item.get("reasons"):
@@ -1608,6 +1659,8 @@ def status_text(cfg: dict, running: list[dict] | None = None, now: float | None 
         line += f"; finished {_clock(item['finished'])}"
         if result.get("attempts"):
             line += f"; attempts {result['attempts']}"
+        if result.get("fallback"):
+            line += f"; done by the fallback worker ({result['fallback']['reason']})"
         if item["status"] in ("error", "failed") and result.get("error"):
             line += f"; detail: {result['error']}"
         if item.get("reasons"):
@@ -1994,6 +2047,54 @@ def protected_skill_links(skills_dir: Path | None = None, home: Path | None = No
     return found
 
 
+def in_protected_folder(path: Path, home: Path | None = None) -> bool:
+    """True when ``path`` is inside a folder macOS keeps from launchd jobs (Desktop, Documents, ...)."""
+    home = home or Path.home()
+    path = Path(os.path.abspath(Path(path).expanduser()))
+    return any(path == home / d or home / d in path.parents for d in PROTECTED_DIRS)
+
+
+LAUNCH_LABEL = "local.ai-bridge"
+
+
+def _stable_python() -> str:
+    """This Python by a path that survives ``brew upgrade`` (not the versioned Cellar folder)."""
+    exe = Path(sys.executable)
+    if "/Cellar/" in str(exe.resolve()):
+        for name in (f"python{sys.version_info[0]}.{sys.version_info[1]}", exe.name):
+            for folder in ("/opt/homebrew/bin", "/usr/local/bin"):
+                cand = Path(folder) / name
+                if cand.exists() and cand.resolve() == exe.resolve():
+                    return str(cand)
+    return str(exe)
+
+
+def launch_agent(config_path: Path, python: str | None = None, path_env: str | None = None,
+                 label: str = LAUNCH_LABEL) -> dict:
+    """The LaunchAgent that keeps the bridge running in the background for this config."""
+    script = Path(__file__).resolve()
+    dirs = []
+    for part in (path_env if path_env is not None else os.environ.get("PATH", "")).split(os.pathsep):
+        if part and os.path.isabs(part) and os.path.isdir(part) and part not in dirs:
+            dirs.append(part)
+    for part in LAUNCHD_DEFAULT_PATH.split(":"):
+        if part not in dirs:
+            dirs.append(part)
+    log = str(Path.home() / "Library" / "Logs" / "ai-bridge.log")
+    return {
+        "Label": label,
+        "ProgramArguments": [python or _stable_python(), str(script), "--loop", "--config",
+                             str(Path(config_path).expanduser().resolve())],
+        "WorkingDirectory": str(script.parent.parent),
+        "EnvironmentVariables": {"PATH": ":".join(dirs), "PYTHONUNBUFFERED": "1"},
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 30,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }
+
+
 def find_launchd_job(config_path: Path, agents_dir: Path | None = None) -> dict | None:
     """The LaunchAgent that runs this coordinator with this config, if any (macOS)."""
     agents_dir = agents_dir or Path.home() / "Library" / "LaunchAgents"
@@ -2145,6 +2246,26 @@ def run_init(cfg_path: Path, project: str, setup_cmd: str | None = None, verify_
         print("   ไม่ใช่ git repository: bridge ต้องใช้ git เพื่อแยก worktree ต่องาน")
         return 2
     job = find_launchd_job(cfg_path, agents_dir) if sys.platform == "darwin" or agents_dir else None
+    for what, path in (("โปรเจกต์", repo), ("config", Path(cfg_path)), ("สะพาน", Path(__file__))):
+        if sys.platform == "darwin" and in_protected_folder(path):
+            print(f"   เตือน: {what} อยู่ใน {_home_short(Path(path).expanduser().resolve())} ซึ่ง macOS ไม่ให้"
+                  "บริการเบื้องหลัง (launchd) อ่าน ย้ายไปไว้ที่อื่น เช่น ~/code")
+    created = None
+    if job is None and (sys.platform == "darwin" or agents_dir):
+        folder = agents_dir or Path.home() / "Library" / "LaunchAgents"
+        plist = folder / f"{LAUNCH_LABEL}.plist"
+        if plist.exists():
+            print(f"   มี {_home_short(plist)} อยู่แล้วแต่รัน config อื่น จึงไม่สร้างใหม่ "
+                  "(สะพาน 2 ตัวจะแย่งกัน) ถ้าจะใช้ config นี้ ให้แก้ --config ในไฟล์นั้น")
+        elif _ask(f"   ยังไม่มีบริการเบื้องหลังที่รันสะพานด้วย config นี้ สร้าง {_home_short(plist)} "
+                  "ให้สะพานรันเองตอนเปิดเครื่องไหม?", yes):
+            data = launch_agent(cfg_path)
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(plist, "wb") as fh:
+                plistlib.dump(data, fh)
+            created = plist
+            job = find_launchd_job(cfg_path, agents_dir)
+            print(f"   สร้างแล้ว (python: {data['ProgramArguments'][0]}) จะเปิดสะพานให้ในขั้นสุดท้าย")
     env = launchd_env(job)
 
     found = detect_project(repo, env)
@@ -2168,6 +2289,9 @@ def run_init(cfg_path: Path, project: str, setup_cmd: str | None = None, verify_
     worker = worker_tool(str(cfg.get("worker_command", "")))
     if worker:
         tools.append(worker)
+    fallback = worker_tool(str(cfg.get("fallback_worker_command", "") or ""))
+    if fallback:
+        tools.append(fallback)
     missing = missing_tools(list(dict.fromkeys(tools)), env)
     plist_changed = False
     if not missing:
@@ -2175,7 +2299,7 @@ def run_init(cfg_path: Path, project: str, setup_cmd: str | None = None, verify_
     for item in missing:
         where = f" (เจอที่ {_home_short(Path(item['dir']))} ในเทอร์มินัลนี้)" if item["dir"] else " (ไม่เจอในเครื่องนี้เลย ต้องติดตั้งก่อน)"
         print(f"   หาไม่เจอ: {item['tool']}{where}")
-    if job is not None and worker and Path(worker).name in ("agy", "agy_worker.sh"):
+    if job is not None and any(w and Path(w).name in ("agy", "agy_worker.sh") for w in (worker, fallback)):
         for name, target in protected_skill_links():
             print(f"   เตือน: skill {name} ของ agy ลิงก์ไป {target} ซึ่ง macOS ไม่ให้ launchd อ่าน "
                   "agy จะค้าง ให้ย้ายไปไว้นอก Desktop/Documents/Downloads/iCloud/Drive")
@@ -2266,6 +2390,15 @@ def run_init(cfg_path: Path, project: str, setup_cmd: str | None = None, verify_
             config_changed = True
             print(f"   เขียนแล้ว (ของเดิมสำรองไว้ที่ {backup.name})")
 
+    if created is not None:
+        print("6) เปิดสะพาน")
+        if not restart:
+            print(f"   ยังไม่เปิด เปิดเองด้วย: launchctl bootstrap gui/{os.getuid()} {created}")
+        else:
+            done = _launchctl("bootstrap", f"gui/{os.getuid()}", str(created))
+            print("   เปิดแล้ว ดู log ได้ที่ ~/Library/Logs/ai-bridge.log" if done.returncode == 0
+                  else f"   เปิดไม่สำเร็จ: {done.stderr.strip()}")
+        return 0 if ok else 1
     if job is not None and (config_changed or plist_changed) and restart:
         busy = stale_lanes(load_config(cfg_path))
         target = f"gui/{os.getuid()}/{job['label']}"

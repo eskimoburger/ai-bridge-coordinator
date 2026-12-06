@@ -87,6 +87,12 @@ worker_command: "python worker.py --task {task_file} --out {outbox_dir}"
 # โมเดลที่ใช้เป็นตัวทำ (ส่งผ่าน {model})
 model: example-free-model
 
+# (ไม่บังคับ) ตัวทำสำรอง: ถ้าตัวทำหลักทำงานนั้นไม่ได้เลย (exit ไม่เป็น 0 หรือไม่แก้อะไร เช่นโควตา agy หมด)
+# สะพานล้าง worktree แล้วให้ตัวนี้เริ่มงานใหม่ งานจากตัวทำสำรองไม่ถูก auto-accept เว้นแต่ fallback_auto_accept: true
+# fallback_worker_command: /opt/homebrew/bin/opencode run --model {model} --auto --archived --title {task_id} -f {task_file} "Complete the task in the attached file. Edit files only inside the current directory. Do not commit, push, or delete branches."
+# fallback_model: opencode/deepseek-v4.1-flash-free
+# fallback_auto_accept: false
+
 # แจ้งเตือนเมื่อจบงาน / ใบงานถูกปฏิเสธ / รอคนทำ: none | mac | webhook (ใส่หลายตัวคั่นด้วย ,)
 #   mac     = แจ้งเตือนมุมจอ macOS
 #   webhook = POST ข้อความไปที่ notify_webhook เช่น https://ntfy.sh/<ชื่อ topic ที่เดายาก> แล้วติดตั้งแอป ntfy บนมือถือ

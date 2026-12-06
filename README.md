@@ -208,6 +208,12 @@ python3 scripts/ai_bridge_coordinator.py --init ~/code/my-project
 
 ใช้ทั้งตอนตั้งค่าครั้งแรกและตอนเปลี่ยนโปรเจกต์ มี 6 ขั้น:
 
+0. (macOS) ถ้ายังไม่มีบริการเบื้องหลังที่รันสะพานด้วย config นี้ จะถามก่อนสร้าง
+   `~/Library/LaunchAgents/local.ai-bridge.plist` ให้สะพานรันเองตอนเปิดเครื่องและเปิดใหม่ถ้าล้ม
+   ใช้ Python ตัวที่รัน `--init` (พาธที่ไม่เปลี่ยนตอน `brew upgrade`) และ PATH ของเทอร์มินัลนี้
+   log อยู่ที่ `~/Library/Logs/ai-bridge.log` ถ้ามีไฟล์นี้อยู่แล้วแต่รัน config อื่น จะไม่ทับ
+   และเตือนถ้าโปรเจกต์ config หรือตัวสะพานอยู่ใน Desktop / Documents / Downloads ซึ่งบริการเบื้องหลังอ่านไม่ได้
+
 1. ดูไฟล์ในโปรเจกต์แล้วเสนอ `setup_command` / `verify_command`
    - Wails (`wails.json`): `cd frontend && npm ci ...` และ `(cd frontend && npm run build) && go vet ./... && go test ./...`
    - Go (`go.mod`): `go test ./...`
@@ -226,6 +232,7 @@ python3 scripts/ai_bridge_coordinator.py --init ~/code/my-project
 5. ถามก่อนเขียน `project_repo`, `setup_command`, `verify_command` ลง `config.yaml` (แก้เฉพาะ 3 บรรทัดนี้
    บรรทัดอื่นและคอมเมนต์อยู่ครบ สำรองของเดิมเป็น `config.backup-<เวลา>.yaml`) ถ้าลองรันไม่ผ่าน จะถามย้ำ
 6. ถามก่อนรีสตาร์ต launchd job ถ้ามีงานรันอยู่จะไม่รีสตาร์ต แต่บอกคำสั่งให้รันเองทีหลัง
+   (ถ้าเพิ่งสร้าง LaunchAgent ในขั้น 0 จะเปิดสะพานให้เลย)
 
 ไม่ได้รันในเทอร์มินัล (เช่นสั่งจากสคริปต์) = รายงานอย่างเดียว ไม่แก้อะไร ใส่ `--yes` ถ้าจะให้ทำทุกข้อเลย
 (`--yes` จะไม่เขียน config ถ้าการลองรันไม่ผ่าน)
@@ -297,6 +304,15 @@ model: gemini-4-hydrogen-high   # ดูรายชื่อด้วย `agy m
   ที่เป็นลิงก์ไปโฟลเดอร์ Desktop / Documents / Downloads, iCloud หรือ Google Drive macOS จะไม่ให้บริการเบื้องหลังอ่าน
   และ `agy` ค้างจนหมดเวลา (ไม่สน `--print-timeout` สะพานต้องฆ่าทิ้ง) ทั้งที่รันจากเทอร์มินัลได้ปกติ
   เช็กด้วย `ls -l ~/.gemini/config/skills` แล้วย้าย skill พวกนั้นไปไว้ที่อื่น เช่น `~/.agents/skills`
+- **ตัวทำสำรอง:** ตั้ง `fallback_worker_command` (และ `fallback_model`) เป็น OpenCode ไว้ได้ ถ้าตัวทำหลัก
+  ทำงานไม่ได้เลย (exit ไม่เป็น 0 หรือไม่แก้อะไร) สะพานล้าง worktree แล้วให้ตัวทำสำรองเริ่มงานนั้นใหม่
+  `agy_worker.sh` เช็ก `agy usage` ก่อนรัน ถ้าโควตาของกลุ่มโมเดลนั้นเหลือ 0% จะหยุดทันที (exit 75)
+  ไม่เสียเวลารอ งานจากตัวทำสำรองไม่ถูก auto-accept (รอคุณตรวจ) เว้นแต่ตั้ง `fallback_auto_accept: true`
+  สรุปผล, `STATUS.md` และแจ้งเตือน (ไม่เกินชั่วโมงละครั้ง) บอกว่าใช้ตัวทำสำรอง
+  ```yaml
+  fallback_worker_command: "/opt/homebrew/bin/opencode run --model {model} --auto --archived --title {task_id} -f {task_file} \"Complete the task in the attached file. Edit files only inside the current directory. Do not commit, push, or delete branches.\""
+  fallback_model: opencode/deepseek-v4.1-flash-free
+  ```
 - เทียบกับ OpenCode ในงานเดียวกัน (ทดสอบ 2026-12-06, `slugify` ที่มีเงื่อนไขขอบ): ทั้งคู่ผ่าน verify รอบแรก
   แต่โค้ดของ OpenCode + DeepSeek V4.1 Flash ผิด 185 จาก 3,000 กรณีสุ่ม (เทสต์ที่มันเขียนเองไม่ครอบ)
   ส่วน `gemini-4-hydrogen-high` ไม่ผิดเลย ใช้ 45 วินาที กินโควตา 5 ชั่วโมงราว 1%
@@ -485,6 +501,9 @@ Drive จึงไม่ต้องอัปโหลดทุก 20 วิน�
 | `max_retries` | verify ไม่ผ่านแล้วส่ง error กลับให้ตัวทำแก้ต่อได้กี่รอบ (`0` = ไม่ลองซ้ำ) | `2` |
 | `worker_command` | คำสั่งรันงาน (`{task_file}`, `{outbox_dir}`, `{work_dir}`, `{repo_dir}`, `{task_id}`, `{model}` — quote ให้อัตโนมัติ) | ปรับตามเครื่อง |
 | `model` | ชื่อโมเดลฟรีที่ใช้เป็นตัวทำ (ส่งผ่าน `{model}`) | ใส่รุ่นที่คุณมีสิทธิ์ |
+| `fallback_worker_command` | ตัวทำสำรอง ใช้เมื่อตัวทำหลักทำงานนั้นไม่ได้เลย (exit ไม่เป็น 0 หรือไม่แก้อะไร) เริ่มใหม่จาก worktree สะอาด | ว่าง (ปิด) |
+| `fallback_model` | `{model}` ของตัวทำสำรอง | เท่ากับ `model` |
+| `fallback_auto_accept` | ให้ auto-accept งานจากตัวทำสำรองด้วย | `false` |
 | `notify_channel` | แจ้งเตือนเมื่อจบงาน: `none` / `mac` / `webhook` (คั่นด้วย `,`) | `mac` |
 | `results_auto_paste` | extension วางผลใหม่ลงช่องแชตเองเมื่อช่องว่าง (ไม่กดส่ง) | `false` |
 | `results_first_hours` | ครั้งแรกที่ browser ดึงผล ย้อนหลังกี่ชั่วโมง | `6` |

@@ -227,3 +227,46 @@ def test_init_yes_does_not_write_when_the_dry_run_fails(tmp_path):
     code = coord.run_init(cfg, str(repo), verify_cmd="false", yes=True, agents_dir=tmp_path / "none", restart=False)
     assert code == 1
     assert cfg.read_text() == before
+
+
+def test_init_yes_creates_the_launch_agent_when_there_is_none(tmp_path, monkeypatch, capsys):
+    repo, cfg = _project_and_config(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}:relative/dir:{tmp_path / 'gone'}:/usr/bin:/bin")
+    agents = tmp_path / "LaunchAgents"
+
+    code = coord.run_init(cfg, str(repo), setup_cmd="", verify_cmd="true", yes=True,
+                          agents_dir=agents, restart=False)
+
+    assert code == 0
+    with open(agents / "local.ai-bridge.plist", "rb") as fh:
+        data = plistlib.load(fh)
+    args = data["ProgramArguments"]
+    assert args[1:] == [str(coord.HERE.resolve()), "--loop", "--config", str(cfg.resolve())]
+    assert Path(args[0]).exists() and "/Cellar/" not in args[0]
+    assert data["KeepAlive"] is True and data["RunAtLoad"] is True
+    path = data["EnvironmentVariables"]["PATH"].split(":")
+    assert path[0] == str(bin_dir) and "relative/dir" not in path and str(tmp_path / "gone") not in path
+    assert path.count("/usr/bin") == 1 and "/sbin" in path
+    assert data["StandardOutPath"].endswith("Library/Logs/ai-bridge.log")
+    assert coord.find_launchd_job(cfg, agents)["label"] == "local.ai-bridge"
+    assert "launchctl bootstrap" in capsys.readouterr().out  # restart=False: tells the user instead
+
+
+def test_init_never_replaces_a_launch_agent_that_runs_another_config(tmp_path, capsys):
+    repo, cfg = _project_and_config(tmp_path)
+    agents = tmp_path / "LaunchAgents"
+    plist = _agent(agents, tmp_path / "other.yaml", "/usr/bin:/bin")
+    before = plist.read_bytes()
+    coord.run_init(cfg, str(repo), setup_cmd="", verify_cmd="true", yes=True, agents_dir=agents, restart=False)
+    assert plist.read_bytes() == before
+    assert "ไม่สร้างใหม่" in capsys.readouterr().out
+
+
+def test_protected_folders(tmp_path):
+    home = tmp_path / "home"
+    assert coord.in_protected_folder(home / "Desktop" / "proj", home)
+    assert coord.in_protected_folder(home / "Library/CloudStorage/x/My Drive", home)
+    assert not coord.in_protected_folder(home / "code" / "Desktop", home)
+    assert not coord.in_protected_folder(home / "DesktopStuff", home)

@@ -959,3 +959,90 @@ def test_agy_worker_passes_the_task_and_model_to_agy(tmp_path):
     missing = subprocess.run([str(script), str(task)], capture_output=True, text=True,
                              env=dict(os.environ, AGY=str(tmp_path / "nope")))
     assert missing.returncode == 127 and "agy not found" in missing.stderr
+
+
+# --------------------------------------------------------------------------- fallback worker
+
+def _broken_main(tmp: Path, exit_code: int) -> str:
+    """Main worker that leaves junk in the worktree and outbox, then fails (or quits with no edits)."""
+    body = "import pathlib, sys\n"
+    if exit_code:
+        body += "pathlib.Path('half-done.txt').write_text('partial')\n"
+        body += "pathlib.Path('app.py').write_text('broken')\n"
+    body += f"sys.exit({exit_code})\n"
+    return _script(tmp, "main.py", body)
+
+
+@pytest.mark.parametrize("exit_code", [3, 0])
+def test_fallback_worker_starts_over_when_the_main_worker_cannot_do_the_task(tmp_path, monkeypatch, exit_code):
+    sent = []
+    monkeypatch.setattr(coord, "_send_all", lambda cfg, ch, title, msg: sent.append(msg) or 1)
+    monkeypatch.setattr(coord, "_FALLBACK_NOTICE", {"at": 0.0})
+    repo, cfg = _auto_cfg(tmp_path)
+    cfg.update(fallback_worker_command=cfg["worker_command"] + " {model}", fallback_model="backup-model",
+               worker_command=_broken_main(tmp_path, exit_code))
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add\n\nfix it", encoding="utf-8")
+
+    summary = coord.scan_once(cfg)
+    run = summary["runs"][0]
+    assert run["status"] == "done", run
+    assert run["attempts"] == 1 and "backup-model" in run["command"]
+    assert "main worker failed" in run["fallback"]["reason"]
+    # started from a clean checkout: the main worker's partial edits are gone
+    assert "half-done.txt" not in _git_out(repo, "show", "--stat", "bridge/fix-add")
+    assert "a + b" in _git_out(repo, "show", "bridge/fix-add:app.py")
+    # never merged without a person, and the user is told once
+    assert "fallback worker" in run["auto_accept"]["skipped"]
+    assert _git_out(repo, "branch", "--list", "bridge/fix-add").strip()
+    assert len(sent) == 1 and "ตัวทำสำรอง" in sent[0]
+    assert not (Path(run["outbox"]) / "half-done.txt").exists()
+    text = coord.format_results(coord.finished_since(cfg, 0), repo)
+    assert "FALLBACK worker" in text
+    assert "done by the fallback worker" in coord.status_text(cfg, [])
+
+
+def test_fallback_worker_can_be_allowed_to_auto_accept(tmp_path, monkeypatch):
+    monkeypatch.setattr(coord, "_send_all", lambda *a: 1)
+    repo, cfg = _auto_cfg(tmp_path, fallback_auto_accept=True)
+    cfg.update(fallback_worker_command=cfg["worker_command"], worker_command=_broken_main(tmp_path, 1))
+    (_inbox(cfg) / "fix-add.md").write_text("# Fix add\n\nfix it", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["auto_accept"].get("merged"), run
+
+
+def test_no_fallback_when_the_main_worker_fails_and_none_is_set(tmp_path):
+    repo = _git_repo(tmp_path)
+    cfg = _cfg(tmp_path, _broken_main(tmp_path, 1), project_repo=str(repo), working_dir=str(tmp_path / "work"))
+    (_inbox(cfg) / "a.md").write_text("# A\n\nx", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["error"] == "exit code 1" and "fallback" not in run
+
+
+def test_a_destructive_fallback_command_is_rejected(tmp_path):
+    cfg = _cfg(tmp_path, _fixer(tmp_path, fix=True), fallback_worker_command="rm -rf / --no-preserve-root")
+    (_inbox(cfg) / "a.md").write_text("# A\n\nx", encoding="utf-8")
+    run = coord.scan_once(cfg)["runs"][0]
+    assert run["status"] == "rejected" and "fallback_worker_command" in run["error"]
+
+
+def test_agy_worker_stops_early_when_the_quota_is_used_up(tmp_path):
+    usage = ("Gemini Models\tWeekly Limit Remaining\t40%\t2026-12-13T03:17:56Z\n"
+             "Gemini Models\tFive Hour Limit Remaining\t{five}\t2026-12-06T08:17:56Z\n"
+             "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n")
+    task = tmp_path / "task.md"
+    task.write_text("# T\n", encoding="utf-8")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "agy_worker.sh"
+
+    def run(five, model):
+        fake = tmp_path / "agy"
+        fake.write_text("#!/bin/sh\nif [ \"$1\" = usage ]; then printf '%s' \"$USAGE\"; exit 0; fi\necho RAN\n",
+                        encoding="utf-8")
+        fake.chmod(0o755)
+        env = dict(os.environ, AGY=str(fake), USAGE=usage.format(five=five))
+        return subprocess.run([str(script), str(task), model], capture_output=True, text=True, env=env)
+
+    spent = run("0%", "gemini-4-hydrogen-high")
+    assert spent.returncode == 75 and "RAN" not in spent.stdout
+    assert "quota used up: Gemini models, Five Hour Limit Remaining (resets 2026-12-06T08:17:56Z)" in spent.stderr
+    assert run("12%", "gemini-4-hydrogen-high").stdout.strip() == "RAN"
+    assert run("0%", "claude-sonnet").stdout.strip() == "RAN"  # a different pool still has quota
